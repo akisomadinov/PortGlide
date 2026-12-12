@@ -19,9 +19,13 @@ final class DeviceSOCKS {
         let child = Process()
         let pipe = Pipe()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        child.arguments = ["-B", helper.path, profile.sshAlias, String(profile.proxyPort), settings.profileID]
-            + Array(Set((settings.workHosts ?? []) + [profile.rdpTargetHost])).sorted()
-            + (settings.workAliases ?? [:]).map { "\($0.key)=\($0.value)" }.sorted()
+        let workHosts = settings.workHosts ?? []
+        let destinations = Set(workHosts + [profile.rdpTargetHost]).sorted()
+        let aliases = (settings.workAliases ?? [:]).map { "\($0.key)=\($0.value)" }.sorted()
+        var arguments = ["-B", helper.path, profile.sshAlias, String(profile.proxyPort), settings.profileID]
+        arguments.append(contentsOf: destinations)
+        arguments.append(contentsOf: aliases)
+        child.arguments = arguments
         child.standardInput = pipe
         child.standardOutput = FileHandle.nullDevice
         child.standardError = FileHandle.nullDevice

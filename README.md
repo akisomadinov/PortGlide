@@ -15,12 +15,13 @@ PortGlide keeps multi-server connection workflows in one place. Select a server 
 - Multiple server and country profiles
 - SSH connectivity checks
 - Managed SOCKS5 tunnels with safe process ownership checks
+- One-click macOS HTTP/HTTPS proxy through the selected SOCKS5 tunnel
 - Independent remote OpenVPN start/stop controls
-- Secure OpenVPN credential rotation through macOS Keychain and SSH stdin
-- Independent RDP tunnel and client launch controls
-- Launch supported desktop applications through the selected SOCKS5 proxy
+- Server-side OpenVPN, a password update dialog, and device-only macOS Keychain storage
+- Independent RDP tunnel switch for an existing desktop client
+- Launch supported desktop applications, including JetBrains Rider, through the selected SOCKS5 proxy
 - Local `.ovpn` handoff to an installed VPN client
-- No password, private-key, or VPN-profile storage
+- Certificate files remain outside the repository and application profile store
 
 ## Requirements
 
@@ -40,39 +41,44 @@ Double-click `RUN-PORTGLIDE.command`, or run:
 
 The signed development bundle is created at `build/PortGlide.app`.
 
-To install PortGlide independently of the source checkout:
+To install independently of the source checkout:
 
 ```bash
 ./scripts/install-user.sh
 ```
 
-This creates `~/Applications/PortGlide.app`. Deleting the repository afterwards does not remove the installed application or its profiles.
+This creates `~/Applications/PortGlide.app`. Removing the checkout does not remove the installed application or its profiles.
 
 For development:
 
 ```bash
 swift run PortGlide
 swift test
+python3 -B -m unittest discover -s Tests -p 'test_*.py' -v
 ```
 
 ## Configuration
 
-PortGlide stores non-secret profiles in:
+PortGlide stores local connection profiles in:
 
 ```text
 ~/Library/Application Support/PortGlide/profiles.json
 ~/Library/Application Support/PortGlide/profiles.backup.json
 ```
 
-SSH hostnames, users, ports, and identity files remain in `~/.ssh/config`. VPN profiles and private keys are never copied into the repository or application profile store.
+Connection profiles contain private infrastructure metadata and stay outside Git. SSH hostnames, users, ports, and identity files remain in `~/.ssh/config`. VPN profiles and private keys are never copied into the repository or application profile store. Profile files and their recovery copy are readable only by the current user.
 
-OpenVPN usernames and passwords are stored separately in macOS Keychain. The remote credential helper receives them through encrypted SSH stdin, never through command-line arguments.
+For server-side OpenVPN, enter the current password in **Обновить пароль**. PortGlide saves it to the device-only Mac Keychain after successful authentication. The VPS uses the credentials and client keys in memory while connected. The optional device-local profile uses OpenVPN Connect on the Mac.
+
+The `Системный HTTP/HTTPS proxy` action starts a local HTTP bridge and applies it to the active macOS network service. macOS asks for administrator confirmation when the setting is enabled or disabled. PortGlide restores the previous proxy configuration when the action is turned off.
 
 See [Configuration](docs/configuration.md) and [Architecture](docs/architecture.md) for details.
 
 ## Security
 
-Never commit `.ovpn`, `.pem`, `.key`, `.p12`, or `.pfx` files. PortGlide passes commands as argument arrays without constructing local shell commands from profile values.
+Never commit credentials, server addresses, local connection profiles, VPN certificates, private keys, or network captures. Use reserved example domains and documentation addresses in fixtures. PortGlide passes commands as argument arrays without constructing local shell commands from profile values.
+
+GitHub Actions scans the complete Git history with Gitleaks and additional checks for private network hosts, personal home paths, and local connection state. Run `gitleaks git --log-opts=--all --redact=100` before publishing changes; `.gitignore` does not remove files already tracked by Git.
 
 Please report vulnerabilities according to [SECURITY.md](SECURITY.md).
 

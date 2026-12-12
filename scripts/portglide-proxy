@@ -1,0 +1,227 @@
+#!/usr/bin/python3
+"""Loopback SOCKS5. Route approved VPN hosts on the Mac and public traffic over SSH."""
+import asyncio
+import ipaddress
+import re
+import signal
+import socket
+import struct
+import sys
+import subprocess
+from pathlib import Path
+from portglide_desktop import has_host_route, selected_profile
+
+
+async def address(reader, kind):
+    if kind == 1:
+        raw = await reader.readexactly(4)
+        return str(ipaddress.IPv4Address(raw)), raw
+    if kind == 4:
+        raw = await reader.readexactly(16)
+        return str(ipaddress.IPv6Address(raw)), raw
+    if kind == 3:
+        size = await reader.readexactly(1)
+        if not size[0]:
+            raise ValueError("Empty name")
+        raw = await reader.readexactly(size[0])
+        return raw.decode("ascii"), size + raw
+    raise ValueError("Unknown address type")
+
+
+async def copy(source, destination):
+    while True:
+        chunk = await source.read(65536)
+        if not chunk:
+            if destination.can_write_eof():
+                destination.write_eof()
+            return
+        destination.write(chunk)
+        await destination.drain()
+
+
+async def exchange(left_reader, left_writer, right_reader, right_writer):
+    tasks = [asyncio.create_task(copy(left_reader, right_writer)),
+             asyncio.create_task(copy(right_reader, left_writer))]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+
+
+def native_owns(profile_id, host, interface):
+    if not interface:
+        return False
+    path = Path.home() / "Library/Application Support/OpenVPN Connect/config.json"
+    return selected_profile(path) == profile_id and has_host_route(host, interface)
+
+
+def work_destinations(entries):
+    addresses = {str(ipaddress.IPv4Address(item)) for item in entries if "=" not in item}
+    destinations = {address: address for address in addresses}
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    for item in entries:
+        if "=" not in item:
+            continue
+        name, address = item.split("=", 1)
+        if (len(name) > 253 or name.endswith(".local") or not re.fullmatch(rf"{label}(?:\.{label})+", name)
+                or address not in addresses or name in destinations
+                or re.fullmatch(r"[0-9.]+", name)):
+            raise ValueError("Invalid VPN hostname mapping")
+        destinations[name] = address
+    return destinations
+
+
+def destination_key(host):
+    name = host.lower().removesuffix(".")
+    try:
+        value = ipaddress.ip_address(name)
+    except ValueError:
+        return name
+    if isinstance(value, ipaddress.IPv6Address) and value.ipv4_mapped:
+        return str(value.ipv4_mapped)
+    return str(value)
+
+
+class Proxy:
+    def __init__(self, profile_id, hosts, upstream):
+        self.profile_id, self.hosts, self.upstream = profile_id, hosts, upstream
+        self.interface = None
+        self.work_connections = set()
+        self.active = 0
+
+    def change_interface(self, interface):
+        if interface != self.interface:
+            self.interface = interface
+            for connection in list(self.work_connections):
+                connection.close()
+
+    async def open_work(self, host, port):
+        interface = self.interface
+        if not await asyncio.to_thread(native_owns, self.profile_id, host, interface):
+            raise OSError("VPN required")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setblocking(False)
+            sock.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(interface))
+            await asyncio.wait_for(asyncio.get_running_loop().sock_connect(sock, (host, port)), 8)
+            if self.interface != interface:
+                raise OSError("VPN changed")
+            return await asyncio.open_connection(sock=sock)
+        except BaseException:
+            sock.close()
+            raise
+
+    async def connection(self, reader, writer):
+        if self.active >= 128:
+            writer.close()
+            return
+        self.active += 1
+        upstream = None
+        responded = False
+        try:
+            version, count = await asyncio.wait_for(reader.readexactly(2), 8)
+            methods = await asyncio.wait_for(reader.readexactly(count), 8)
+            if version != 5 or 0 not in methods:
+                writer.write(b"\x05\xff")
+                return
+            writer.write(b"\x05\x00")
+            await writer.drain()
+            header = await asyncio.wait_for(reader.readexactly(4), 8)
+            if header[:3] != b"\x05\x01\x00":
+                raise ValueError("CONNECT required")
+            host, raw = await asyncio.wait_for(address(reader, header[3]), 8)
+            port_data = await asyncio.wait_for(reader.readexactly(2), 8)
+            port, = struct.unpack("!H", port_data)
+            work_address = self.hosts.get(destination_key(host))
+            if work_address is not None:
+                # Only the TCP destination changes. HTTP Host and TLS SNI stay with the client.
+                source, upstream = await self.open_work(work_address, port)
+                self.work_connections.add(upstream)
+                reply = b"\x05\x00\x00\x01" + bytes(6)
+            else:
+                source, upstream = await asyncio.open_connection("127.0.0.1", self.upstream)
+                upstream.write(b"\x05\x01\x00")
+                if await asyncio.wait_for(source.readexactly(2), 8) != b"\x05\x00":
+                    raise OSError("SSH SOCKS unavailable")
+                upstream.write(header + raw + port_data)
+                await upstream.drain()
+                prefix = await asyncio.wait_for(source.readexactly(4), 15)
+                _, bound = await asyncio.wait_for(address(source, prefix[3]), 8)
+                reply = prefix + bound + await asyncio.wait_for(source.readexactly(2), 8)
+            writer.write(reply)
+            responded = True
+            await writer.drain()
+            if reply[1] == 0:
+                await exchange(reader, writer, source, upstream)
+        except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError):
+            if not responded:
+                writer.write(b"\x05\x01\x00\x01" + bytes(6))
+        finally:
+            self.active -= 1
+            if upstream:
+                self.work_connections.discard(upstream)
+                upstream.close()
+            writer.close()
+
+
+async def main():
+    alias, port, profile_id, *hosts = sys.argv[1:]
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", alias) or not re.fullmatch(r"[0-9]+", profile_id):
+        raise ValueError("Invalid profile")
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        backend = reservation.getsockname()[1]
+    stopped = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
+    proxy = Proxy(profile_id, work_destinations(hosts), backend)
+    ssh = await asyncio.create_subprocess_exec("/usr/bin/ssh", "-N", "-D", f"127.0.0.1:{backend}",
+            "-a", "-x", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8", "--", alias,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    try:
+        # Only publish the front port after our SSH process owns the backend listener.
+        for _ in range(65):
+            if stopped.is_set():
+                return
+            if ssh.returncode is not None:
+                raise OSError("SSH exited")
+            if await asyncio.to_thread(lambda: subprocess.run(
+                    ["/usr/sbin/lsof", "-nP", "-a", "-p", str(ssh.pid), f"-iTCP@127.0.0.1:{backend}", "-sTCP:LISTEN"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0):
+                break
+            await asyncio.sleep(.15)
+        else:
+            raise TimeoutError("SSH did not start")
+        async with await asyncio.start_server(proxy.connection, "127.0.0.1", int(port)) as service:
+            reader = asyncio.StreamReader()
+            transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+            async def track():
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        return
+                    value = line.decode("ascii").strip()
+                    proxy.change_interface(value if re.fullmatch(r"utun[0-9]+", value) else None)
+            inputs = asyncio.create_task(track())
+            exit_ssh = asyncio.create_task(ssh.wait())
+            shutdown = asyncio.create_task(stopped.wait())
+            try:
+                await asyncio.wait([inputs, exit_ssh, shutdown], return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                inputs.cancel()
+                exit_ssh.cancel()
+                shutdown.cancel()
+                transport.close()
+                proxy.change_interface(None)
+    finally:
+        if ssh.returncode is None:
+            ssh.terminate()
+            await ssh.wait()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except (OSError, ValueError, asyncio.TimeoutError) as error:
+        sys.exit("Proxy unavailable (" + type(error).__name__ + ")")

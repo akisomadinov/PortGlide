@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Add device-local VPN relaying and private server VPN sessions with credentials supplied over SSH stdin.
+- Add configurable work-host routing, application ordering, visibility, color scheme, and compact window layouts.
+- Launch supported managed applications through LaunchServices with proxy settings.
+- Preserve profile recovery and user installation while restricting profile files to the current user.
+- Replace infrastructure-specific test fixtures and scan public Git history for secrets and private connection metadata.
+- Restore JetBrains Rider in the managed application list and make the main window fully resizable.
+- Reliably stop the running bundle before replacement so every rebuild opens the new executable.
+- Add a restorable macOS HTTP/HTTPS system proxy backed by the selected SOCKS5 tunnel.
+- Add a localhost-only HTTP proxy bridge for Rider, NuGet, browsers, and other system-proxy-aware applications.
 - Keep managed-application status synchronized with the actual macOS process state.
 - Distinguish applications launched through PortGlide from applications opened elsewhere.
 - Add OpenVPN credential rotation backed by macOS Keychain and SSH stdin.
@@ -11,8 +20,6 @@
 - Recreate the generated app bundle before signing to avoid stale Finder/iCloud metadata.
 - Move OpenVPN and RDP into a separate bottom `Удалённый доступ` section.
 - Add persistent interface settings for hiding individual services and sections.
-- Back up profiles automatically and recover a missing or corrupt primary profile file.
-- Add a user-local installer so the application survives deletion of the source checkout.
 
 ## 0.1.0
 

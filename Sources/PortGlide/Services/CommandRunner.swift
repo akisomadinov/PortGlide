@@ -55,7 +55,8 @@ final class CommandRunner {
             do {
                 try process.run()
                 if let input, let inputPipe {
-                    inputPipe.fileHandleForWriting.write(input)
+                    // The child can exit before consuming stdin (e.g. SSH host key rejection).
+                    try? inputPipe.fileHandleForWriting.write(contentsOf: input)
                     try? inputPipe.fileHandleForWriting.close()
                 }
             } catch {

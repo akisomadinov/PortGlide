@@ -3,58 +3,41 @@ import SwiftUI
 struct VPNCredentialsEditor: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var controller: TunnelController
-
     let profile: ServerProfile
+    let startRDP: Bool
     @State private var username = ""
     @State private var password = ""
-    @State private var isSubmitting = false
+    @State private var submitting = false
+    @State private var failure: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Доступ OpenVPN").font(.title2.bold())
-                Text(profile.name).foregroundStyle(.secondary)
-            }
-
-            Form {
-                TextField("Доменный логин", text: $username)
-                    .textContentType(.username)
-                SecureField("Новый пароль", text: $password)
-                    .textContentType(.password)
-                Text("Credentials передаются на VPS только через SSH stdin и сохраняются в macOS Keychain. В JSON, аргументы процессов и Git они не попадают.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .formStyle(.grouped)
-
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Доступ к VPN").font(.title2.bold())
+            TextField("Доменный логин", text: $username).textContentType(.username)
+            SecureField("Текущий пароль VPN", text: $password).textContentType(.password)
+            Text("После успешного входа пароль сохранится в Связке ключей Mac. На время подключения VPS получает пароль и клиентский ключ в оперативную память.")
+                .font(.caption).foregroundStyle(.secondary)
+            if let failure { Text(failure).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
                 Spacer()
-                Button("Отмена") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Обновить и перезапустить") {
+                Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction).disabled(submitting)
+                Button(submitting ? "Подключение…" : "Сохранить и подключить") {
+                    submitting = true
+                    failure = nil
                     Task {
-                        isSubmitting = true
-                        let success = await controller.updateRemoteVPNCredentials(
-                            profile,
-                            username: username,
-                            password: password
-                        )
-                        isSubmitting = false
-                        if success { dismiss() }
+                        defer { submitting = false }
+                        do {
+                            try await controller.updateServerPassword(profile, username: username, password: password)
+                            password = ""
+                            dismiss()
+                            if startRDP { await controller.startRDP(profile) }
+                        } catch { failure = error.localizedDescription }
                     }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isSubmitting || username.isEmpty || password.isEmpty)
-                .keyboardShortcut(.defaultAction)
+                }.keyboardShortcut(.defaultAction).disabled(submitting || username.isEmpty || password.isEmpty)
             }
         }
-        .padding(24)
-        .frame(width: 520, height: 360)
-        .onAppear {
-            if let credentials = controller.storedVPNCredentials(for: profile) {
-                username = credentials.username
-                password = credentials.password
-            }
-        }
+        .padding(20).frame(minWidth: 320, idealWidth: 400).fixedSize(horizontal: false, vertical: true)
+        .interactiveDismissDisabled(submitting)
+        .onAppear { username = controller.storedVPNCredentials(for: profile)?.username ?? "" }
     }
 }

@@ -1,0 +1,12 @@
+[Unit]
+Description=Restrict PortGlide work traffic to its VPN
+Before=portglide-work-vpn.service ssh.service
+After=nftables.service ufw.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nft -f /etc/portglide/work-vpn.nft
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -4,103 +4,124 @@ struct ProfileDetailView: View {
     let profile: ServerProfile
     let onEdit: () -> Void
     @EnvironmentObject private var controller: TunnelController
-    @State private var showsVPNCredentials = false
     @State private var showsInterfaceSettings = false
+    @State private var showsPassword = false
+    @State private var resumeRDP = false
 
     @AppStorage(InterfacePreferences.showSSH) private var showSSH = true
     @AppStorage(InterfacePreferences.showSOCKS5) private var showSOCKS5 = true
+    @AppStorage(InterfacePreferences.showSystemProxy) private var showSystemProxy = true
     @AppStorage(InterfacePreferences.showApplications) private var showApplications = true
     @AppStorage(InterfacePreferences.showLocalVPN) private var showLocalVPN = true
     @AppStorage(InterfacePreferences.showRemoteOpenVPN) private var showRemoteOpenVPN = true
     @AppStorage(InterfacePreferences.showRDP) private var showRDP = true
 
+    @AppStorage(InterfacePreferences.sectionOrder) private var sectionOrder = ""
+    @AppStorage(InterfacePreferences.serviceOrder) private var serviceOrder = ""
+    @AppStorage(InterfacePreferences.workOrder) private var workOrder = ""
+    @AppStorage(InterfacePreferences.applicationOrder) private var applicationOrder = ""
+    @AppStorage(InterfacePreferences.hiddenApplications) private var hiddenApplications = ""
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                HStack(spacing: 14) {
-                    Text(profile.flag.isEmpty ? "🌐" : profile.flag).font(.system(size: 46))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(profile.name).font(.largeTitle.bold())
-                        Text(profile.sshAlias).font(.callout.monospaced()).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Вид", systemImage: "eye", action: { showsInterfaceSettings = true })
-                    Button("Профиль", systemImage: "slider.horizontal.3", action: onEdit)
-                }
-
-                if showSSH || showSOCKS5 {
-                    GroupBox("Подключения") {
-                        VStack(spacing: 0) {
-                            if showSSH {
-                                sshRow
-                            }
-
-                            if showSSH && showSOCKS5 {
-                                Divider()
-                            }
-
-                            if showSOCKS5 {
-                                proxyRow
-                            }
+        GeometryReader { area in
+            let narrow = area.size.width < 430
+            ScrollView {
+                VStack(alignment: .leading, spacing: narrow ? 12 : 20) {
+                    HStack(spacing: 10) {
+                        Text(profile.flag.isEmpty ? "🌐" : profile.flag)
+                            .font(.system(size: narrow ? 25 : 42))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(profile.name).font(narrow ? .headline : .largeTitle.bold())
+                            Text(profile.sshAlias).font(.caption.monospaced()).foregroundStyle(.secondary)
                         }
-                        .padding(.horizontal, 8)
+                        Spacer(minLength: 2)
+                        if narrow { headerActions.labelStyle(.iconOnly) }
+                        else { headerActions }
+
                     }
-                }
-
-                if showApplications {
-                    applicationsSection
-                }
-
-                if showLocalVPN {
-                    localVPNSection
-                }
-
-                if showRemoteOpenVPN || showRDP {
-                    Text("OpenVPN и RDP управляются отдельно. Включение OpenVPN никогда не открывает Windows App автоматически.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-
-                    GroupBox("Удалённый доступ") {
-                        VStack(spacing: 0) {
-                            if showRemoteOpenVPN {
-                                remoteOpenVPNRow
+                    ForEach(InterfacePreferences.ordered(InterfacePreferences.sections, stored: sectionOrder), id: \.self) { id in
+                        switch id {
+                        case "connections":
+                            rows("Подключения", ids: connectionIDs) { item in
+                                switch item {
+                                case "ssh": sshRow
+                                case "socks": proxyRow
+                                default: systemProxyRow
+                                }
                             }
-
-                            if showRemoteOpenVPN && showRDP {
-                                Divider()
+                        case "applications":
+                            if showApplications && !visibleApplications.isEmpty { applicationsSection }
+                        case "work":
+                            rows("Рабочий доступ", ids: workIDs) { item in
+                                if item == "vpn" {
+                                    if profile.deviceVPN != nil { deviceVPNRow } else { remoteOpenVPNRow }
+                                } else {
+                                    if profile.deviceVPN != nil { deviceDesktopRow } else { rdpRow }
+                                }
                             }
-
-                            if showRDP {
-                                rdpRow
-                            }
+                        default:
+                            if profile.deviceVPN == nil && !profile.usesPrivateServerVPN && showLocalVPN { localVPNSection }
                         }
-                        .padding(.horizontal, 8)
                     }
                 }
+                .padding(narrow ? 10 : 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(24)
+            .environment(\.narrowPortGlideLayout, narrow)
         }
         .task(id: profile.id) {
             await controller.refresh(profile)
-            var secondsSinceConnectionRefresh = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if !Task.isCancelled {
-                    controller.refreshApplicationStates(profile)
-                    secondsSinceConnectionRefresh += 1
-                    if secondsSinceConnectionRefresh >= 5 {
-                        await controller.refreshConnectionStates(profile)
-                        secondsSinceConnectionRefresh = 0
-                    }
-                }
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+                await controller.refresh(profile)
             }
         }
-        .sheet(isPresented: $showsVPNCredentials) {
-            VPNCredentialsEditor(profile: profile)
-                .environmentObject(controller)
-        }
         .sheet(isPresented: $showsInterfaceSettings) {
-            InterfaceSettingsView()
+            InterfaceSettingsView(deviceVPN: profile.deviceVPN != nil || profile.usesPrivateServerVPN)
+        }
+        .sheet(isPresented: $showsPassword) {
+            VPNCredentialsEditor(profile: profile, startRDP: resumeRDP)
+        }
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: 5) {
+            Button("Вид", systemImage: "eye") { showsInterfaceSettings = true }
+                .help("Вид и порядок")
+            Button("Профиль", systemImage: "slider.horizontal.3", action: onEdit)
+                .disabled(controller.hasSystemProxySession(for: profile) || controller.managesVPN(profile))
+        }
+    }
+
+    private var connectionIDs: [String] {
+        let visible = ["ssh": showSSH, "socks": showSOCKS5, "system": showSystemProxy]
+        return InterfacePreferences.ordered(InterfacePreferences.services, stored: serviceOrder)
+            .filter { visible[$0] == true }
+    }
+
+    private var workIDs: [String] {
+        InterfacePreferences.ordered(InterfacePreferences.work, stored: workOrder)
+            .filter { $0 == "vpn" ? showRemoteOpenVPN : showRDP }
+    }
+
+    private var visibleApplications: [ManagedApplication] {
+        let apps = ManagedApplication.installed
+        let hidden = InterfacePreferences.names(in: hiddenApplications)
+        let order = InterfacePreferences.ordered(apps.map(\.id), stored: applicationOrder)
+        return order.filter { !hidden.contains($0) }.compactMap { id in apps.first { $0.id == id } }
+    }
+
+    @ViewBuilder private func rows<V: View>(_ title: String, ids: [String], @ViewBuilder row: @escaping (String) -> V) -> some View {
+        if let first = ids.first {
+            GroupBox(title) {
+                VStack(spacing: 0) {
+                    ForEach(ids, id: \.self) { id in
+                        if id != first { Divider() }
+                        row(id)
+                    }
+                }
+                .padding(.horizontal, 8)
+            }
         }
     }
 
@@ -134,10 +155,30 @@ struct ProfileDetailView: View {
         )
     }
 
+    private var systemProxyRow: some View {
+        let hasSession = controller.hasSystemProxySession(for: profile)
+        return ServiceListRow(
+            title: "Системный HTTP/HTTPS proxy",
+            subtitle: "127.0.0.1:\(profile.systemProxyPort) → SOCKS5 :\(profile.proxyPort)",
+            systemImage: "network.badge.shield.half.filled",
+            state: connectionState.systemProxy,
+            primaryTitle: connectionState.systemProxy.isActive || hasSession ? "Выключить" : "Включить",
+            primaryAction: {
+                Task {
+                    if connectionState.systemProxy.isActive || hasSession {
+                        await controller.stopSystemProxy(profile)
+                    } else {
+                        await controller.startSystemProxy(profile)
+                    }
+                }
+            }
+        )
+    }
+
     private var remoteOpenVPNRow: some View {
         ServiceListRow(
             title: "OpenVPN на VPS",
-            subtitle: profile.remoteVPNService.isEmpty ? "Сервис не настроен" : profile.remoteVPNService,
+            subtitle: profile.usesPrivateServerVPN ? profile.name : (profile.remoteVPNService.isEmpty ? "Сервис не настроен" : profile.remoteVPNService),
             systemImage: "shield.lefthalf.filled",
             state: connectionState.remoteVPN,
             primaryTitle: connectionState.remoteVPN.isActive ? "Выключить" : "Включить",
@@ -145,13 +186,16 @@ struct ProfileDetailView: View {
                 Task {
                     if connectionState.remoteVPN.isActive {
                         await controller.stopRemoteVPN(profile)
+                    } else if await controller.needsServerPassword(profile) {
+                        resumeRDP = false
+                        showsPassword = true
                     } else {
                         await controller.startRemoteVPN(profile)
                     }
                 }
             },
-            secondaryTitle: "Обновить доступ",
-            secondaryAction: { showsVPNCredentials = true }
+            secondaryTitle: profile.usesPrivateServerVPN ? "Обновить пароль" : nil,
+            secondaryAction: { resumeRDP = false; showsPassword = true }
         )
     }
 
@@ -166,38 +210,70 @@ struct ProfileDetailView: View {
                 Task {
                     if connectionState.rdp.isActive {
                         await controller.stopRDP(profile)
+                    } else if await controller.needsServerPassword(profile) {
+                        resumeRDP = true
+                        showsPassword = true
                     } else {
                         await controller.startRDP(profile)
                     }
                 }
-            },
-            secondaryTitle: "Открыть RDP",
-            secondaryAction: { Task { await controller.openRDPClient(profile) } }
+            }
         )
     }
 
     private var applicationsSection: some View {
         GroupBox("Приложения через SOCKS5") {
             VStack(spacing: 0) {
-                ForEach(Array(ManagedApplication.supported.enumerated()), id: \.element.id) { index, application in
+                ForEach(Array(visibleApplications.enumerated()), id: \.element.id) { index, application in
                     if index > 0 { Divider() }
                     let appState = controller.state(for: application, profile: profile)
+                    let canRelaunch = controller.canRelaunch(application, profile: profile)
                     ServiceListRow(
-                        title: application.name,
+                        title: application.displayName,
                         subtitle: "Запуск через \(profile.name) · 127.0.0.1:\(profile.proxyPort)",
                         systemImage: application.systemImage,
                         state: appState,
-                        primaryTitle: appState.isActive ? "Уже запущено" : "Запустить",
+                        primaryTitle: canRelaunch ? "Перезапустить с прокси" : (appState.isActive ? "Уже запущено" : "Запустить"),
                         primaryAction: {
-                            Task { await controller.launch(application, through: profile) }
+                            Task {
+                                if canRelaunch { await controller.relaunch(application, through: profile) }
+                                else { await controller.launch(application, through: profile) }
+                            }
                         },
-                        primaryDisabled: appState.isActive
-                            || !FileManager.default.isExecutableFile(atPath: application.binaryPath)
+                        primaryDisabled: (appState.isActive && !canRelaunch)
+                            || application.resolvedBinaryPath == nil
                     )
                 }
             }
             .padding(.horizontal, 8)
         }
+    }
+
+    private var deviceVPNRow: some View {
+        let running = controller.managesVPN(profile)
+        return ServiceListRow(
+            title: "VPN через " + profile.name,
+            subtitle: "OpenVPN Connect на этом Mac",
+            systemImage: "lock.shield",
+            state: connectionState.localVPN,
+            primaryTitle: running ? "Отключить" : "Подключить",
+            primaryAction: { Task {
+                if running { await controller.stopDeviceVPN(profile) }
+                else { await controller.startDeviceVPN(profile) }
+            } }
+        )
+    }
+
+    private var deviceDesktopRow: some View {
+        ServiceListRow(
+            title: "RDP-туннель",
+            subtitle: "127.0.0.1:\(profile.rdpLocalPort)",
+            systemImage: "desktopcomputer",
+            state: connectionState.rdp,
+            primaryTitle: controller.managesDesktop(profile) ? "Отключить" : "Включить",
+            primaryAction: { Task { await controller.toggleDeviceDesktop(profile) } },
+            primaryDisabled: connectionState.localVPN.isWorking
+        )
     }
 
     private var localVPNSection: some View {

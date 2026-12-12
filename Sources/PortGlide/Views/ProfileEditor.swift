@@ -20,24 +20,39 @@ struct ProfileEditor: View {
                     TextField("Название", text: $draft.name)
                     TextField("Флаг", text: $draft.flag)
                     TextField("SSH alias", text: $draft.sshAlias)
+                        .disabled(draft.usesPrivateServerVPN)
                 }
                 Section("SOCKS5 proxy") {
                     TextField("Локальный порт", value: $draft.proxyPort, format: .number)
                 }
-                Section("RDP через VPS") {
+                Section("Системный HTTP/HTTPS proxy") {
+                    TextField("Локальный порт bridge", value: $draft.systemProxyPort, format: .number)
+                    Text("HTTP bridge нужен приложениям, которые не поддерживают SOCKS5 напрямую.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section("Рабочий ПК") {
                     TextField("Локальный порт", value: $draft.rdpLocalPort, format: .number)
                     TextField("RDP target host", text: $draft.rdpTargetHost)
                     TextField("RDP target port", value: $draft.rdpTargetPort, format: .number)
-                    TextField("Remote OpenVPN service", text: $draft.remoteVPNService)
-                }
-                Section("Локальный VPN-клиент") {
-                    HStack {
-                        TextField("Путь к .ovpn", text: $draft.vpnConfigPath)
-                        Button("Выбрать…", action: chooseVPNFile)
+                    if draft.deviceVPN == nil && !draft.usesPrivateServerVPN {
+                        TextField("Remote OpenVPN service", text: $draft.remoteVPNService)
                     }
-                    Text("Сохраняется только путь; содержимое и ключи приложение не читает.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                }
+                if draft.usesPrivateServerVPN {
+                    Section("Сертификат для VPN на VPS") {
+                        TextField("Файл .ovpn на этом Mac", text: Binding(get: { draft.remoteVPNIdentityPath ?? "" }, set: { draft.remoteVPNIdentityPath = $0 }))
+                    }
+                } else if draft.deviceVPN == nil {
+                    Section("Локальный VPN-клиент") {
+                        HStack {
+                            TextField("Путь к .ovpn", text: $draft.vpnConfigPath)
+                            Button("Выбрать…", action: chooseVPNFile)
+                        }
+                        Text("Сохраняется только путь; содержимое и ключи приложение не читает.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 if let errorMessage {
                     Text(errorMessage).foregroundStyle(.red)

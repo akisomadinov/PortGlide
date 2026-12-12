@@ -7,57 +7,21 @@ struct ContentView: View {
     @State private var profileToDelete: ServerProfile?
 
     var body: some View {
-        NavigationSplitView {
-            List(store.profiles, selection: $store.selectedID) { profile in
-                HStack(spacing: 10) {
-                    Text(profile.flag.isEmpty ? "🌐" : profile.flag).font(.title2)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(profile.name)
-                        Text(profile.sshAlias).font(.caption).foregroundStyle(.secondary)
+        GeometryReader { space in
+            if space.size.width < 630 {
+                VStack(spacing: 0) {
+                    if store.profiles.count > 1 {
+                        Picker("Профиль", selection: $store.selectedID) {
+                            ForEach(store.profiles) { profile in Text(profile.name).tag(Optional(profile.id)) }
+                        }.padding(.horizontal)
                     }
-                }
-                .tag(profile.id)
-                .contextMenu {
-                    Button("Редактировать") { editedProfile = profile }
-                    Button("Удалить", role: .destructive) { profileToDelete = profile }
-                }
-            }
-            .navigationTitle("Страны")
-            .toolbar {
-                ToolbarItemGroup {
-                    Button("Добавить страну", systemImage: "plus") {
-                        editedProfile = ServerProfile(
-                            name: "Новая страна",
-                            flag: "🌐",
-                            sshAlias: "new-vps",
-                            proxyPort: nextFreePort(start: 1091),
-                            rdpLocalPort: nextFreePort(start: 13391),
-                            rdpTargetHost: "127.0.0.1"
-                        )
+                    if store.selectedProfile == nil {
+                        Button("Добавить профиль") { addProfile() }
                     }
-                    Menu {
-                        Button("Восстановить пример профиля") {
-                            try? store.resetDefaults()
-                        }
-                    } label: {
-                        Label("Дополнительно", systemImage: "ellipsis.circle")
-                    }
+                    detail
                 }
-            }
-        } detail: {
-            if let profile = store.selectedProfile {
-                ProfileDetailView(profile: profile) { editedProfile = profile }
             } else {
-                VStack(spacing: 12) {
-                    Image(systemName: "globe.europe.africa")
-                        .font(.system(size: 42))
-                        .foregroundStyle(.secondary)
-                    Text("Выберите страну")
-                        .font(.title2)
-                    Text("Или добавьте новый VPS через кнопку +")
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                NavigationSplitView { sidebar } detail: { detail }
             }
         }
         .sheet(item: $editedProfile) { profile in
@@ -84,11 +48,72 @@ struct ContentView: View {
         } message: {
             Text(store.persistenceError ?? "Неизвестная ошибка")
         }
-        .frame(minWidth: 880, minHeight: 620)
+        .frame(
+            minWidth: 260,
+            maxWidth: .infinity,
+            minHeight: 180,
+            maxHeight: .infinity
+        )
+    }
+
+    private var sidebar: some View {
+        List(store.profiles, selection: $store.selectedID) { profile in
+            HStack(spacing: 10) {
+                Text(profile.flag.isEmpty ? "🌐" : profile.flag).font(.title2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(profile.name)
+                    Text(profile.sshAlias).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .tag(profile.id)
+            .contextMenu {
+                Button("Редактировать") { editedProfile = profile }
+                    .disabled(controller.hasSystemProxySession(for: profile) || controller.managesVPN(profile))
+                Button("Удалить", role: .destructive) { profileToDelete = profile }
+                    .disabled(controller.hasSystemProxySession(for: profile) || controller.managesVPN(profile))
+            }
+        }
+        .navigationTitle("Страны")
+        .toolbar {
+            ToolbarItemGroup {
+                Button("Добавить страну", systemImage: "plus", action: addProfile)
+                Menu {
+                    Button("Восстановить пример профиля") {
+                        try? store.resetDefaults()
+                    }
+                    .disabled(SystemProxyManager.hasPersistedSession || controller.activeDeviceProfile != nil)
+                } label: {
+                    Label("Дополнительно", systemImage: "ellipsis.circle")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        if let profile = store.selectedProfile {
+            ProfileDetailView(profile: profile) { editedProfile = profile }
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: "globe.europe.africa")
+                    .font(.system(size: 42))
+                    .foregroundStyle(.secondary)
+                Text("Выберите страну")
+                    .font(.title2)
+                Text("Или добавьте новый VPS через кнопку +")
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func addProfile() {
+        editedProfile = ServerProfile(name: "Новая страна", flag: "🌐", sshAlias: "new-vps",
+                                      proxyPort: nextFreePort(start: 1091), systemProxyPort: nextFreePort(start: 11091),
+                                      rdpLocalPort: nextFreePort(start: 13391), rdpTargetHost: "127.0.0.1")
     }
 
     private func nextFreePort(start: Int) -> Int {
-        let used = Set(store.profiles.flatMap { [$0.proxyPort, $0.rdpLocalPort] })
+        let used = Set(store.profiles.flatMap { [$0.proxyPort, $0.systemProxyPort, $0.rdpLocalPort] })
         return (start...65535).first(where: { !used.contains($0) }) ?? start
     }
 }

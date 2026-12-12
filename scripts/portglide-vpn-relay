@@ -1,0 +1,152 @@
+#!/usr/bin/python3
+"""Carry one local OpenVPN UDP session over the owner's SSH connection."""
+import json
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import threading
+
+READY = b"PG-UDP/1\n"
+MAX_DATAGRAM = 65507
+MAX_PENDING = 512 * 1024
+
+
+def forward(udp, source, sink, local=False, desktop=None):
+    """Frame UDP over the SSH byte stream. Limit memory if the stream stalls."""
+    incoming = bytearray()
+    outgoing = bytearray()
+    peer = None
+    last_packet = 0.0
+    udp.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * MAX_DATAGRAM)
+    udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * MAX_DATAGRAM)
+    udp.setblocking(False)
+    os.set_blocking(source, False)
+    os.set_blocking(sink, False)
+    readers = [source, udp]
+    if local:
+        readers.append(0)  # The owning application holds this pipe open.
+    while True:
+        readable, writable, _ = select.select(readers, [sink] if outgoing else [], [])
+        if local and 0 in readable:
+            control = os.read(0, 1024)
+            if not control:
+                return
+            if desktop:
+                desktop.handle(control)
+        if udp in readable:
+            try:
+                data, address = udp.recvfrom(MAX_DATAGRAM)
+            except (BlockingIOError, ConnectionRefusedError):
+                continue
+            now = time.monotonic()
+            if local and peer != address and peer is not None and now - last_packet < 5:
+                continue
+            peer, last_packet = address, now
+            if data and len(outgoing) + len(data) + 2 <= MAX_PENDING:
+                outgoing.extend(struct.pack("!H", len(data)))
+                outgoing.extend(data)
+        if source in readable:
+            data = os.read(source, 65536)
+            if not data:
+                return
+            incoming.extend(data)
+            while len(incoming) >= 2:
+                size, = struct.unpack_from("!H", incoming)
+                if not 0 < size <= MAX_DATAGRAM:
+                    raise ValueError("Invalid packet length")
+                if len(incoming) < size + 2:
+                    break
+                packet = incoming[2:2 + size]
+                del incoming[:2 + size]
+                try:
+                    if not local:
+                        udp.send(packet)
+                    elif peer is not None:
+                        udp.sendto(packet, peer)
+                except (BlockingIOError, ConnectionRefusedError):
+                    pass  # UDP may drop packets. OpenVPN handles retransmission.
+        if sink in writable:
+            sent = os.write(sink, outgoing)
+            del outgoing[:sent]
+
+
+def server():
+    with open("/etc/portglide/vpn-peer.json", encoding="utf-8") as config:
+        peer = json.load(config)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.connect((peer["host"], int(peer["port"])))
+        os.write(1, READY)
+        forward(udp, 0, 1)
+
+
+def client(alias, port, session, desktop):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", alias) or not 1024 <= port <= 65535:
+        raise ValueError("Invalid local configuration")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.bind(("127.0.0.1", port))
+        with subprocess.Popen([
+            "/usr/bin/ssh", "-T", "-a", "-x", "-o", "BatchMode=yes",
+            "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=2", "--", alias,
+            "/usr/local/libexec/portglide-vpn-relay"
+        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as ssh:
+            try:
+                ready = bytearray()
+                pending = bytearray()
+                deadline = time.monotonic() + 15
+                while len(ready) < len(READY):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("SSH did not become ready")
+                    readable, _, _ = select.select([ssh.stdout, 0], [], [], remaining)
+                    if not readable:
+                        raise TimeoutError("SSH did not become ready")
+                    if 0 in readable:
+                        control = os.read(0, 1024)
+                        if not control:
+                            return
+                        pending.extend(control)
+                        if len(pending) > 1024:
+                            raise ValueError("Invalid control input")
+                    if ssh.stdout not in readable:
+                        continue
+                    chunk = os.read(ssh.stdout.fileno(), len(READY) - len(ready))
+                    if not chunk:
+                        raise EOFError("SSH disconnected")
+                    ready.extend(chunk)
+                if ready != READY:
+                    raise ValueError("Incompatible relay")
+                os.write(1, b"READY\n")
+                if pending:
+                    desktop.handle(pending)
+                threading.Thread(target=session.report_changes, daemon=True).start()
+                forward(udp, ssh.stdout.fileno(), ssh.stdin.fileno(), local=True, desktop=desktop)
+            finally:
+                ssh.terminate()
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        if len(sys.argv) == 1:
+            server()
+        elif len(sys.argv) == 8 and sys.argv[1] == "client":
+            from portglide_desktop import DesktopControl, NativeSession
+            session = NativeSession(sys.argv[7], int(sys.argv[3]), sys.argv[5])
+            desktop = DesktopControl(int(sys.argv[4]), sys.argv[5], int(sys.argv[6]), session)
+            try:
+                client(sys.argv[2], int(sys.argv[3]), session, desktop)
+            finally:
+                desktop.close()
+        else:
+            sys.exit(2)
+    except (OSError, EOFError, ValueError, KeyError) as error:
+        # Keep payloads, usernames and VPN configuration out of diagnostics.
+        sys.exit("VPN transport failed (" + type(error).__name__ + ")")

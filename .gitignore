@@ -12,6 +12,20 @@ DerivedData/
 *.pfx
 *.key
 *.pem
+*.crt
+*.cer
+*.der
+*.p7b
+*.p7c
+.ssh/
+id_rsa*
+id_ed25519*
+known_hosts*
+authorized_keys
+.env
+.env.*
+!.env.example
+!.env.sample
 
 # Local runtime state and logs.
 *.pid
@@ -20,6 +34,20 @@ DerivedData/
 
 # Local profiles and machine-specific metadata.
 profiles.json
+profiles.*.json
+system-proxy*.json
+vpn-peer.json
+work-vpn.conf
+work-vpn.nft
+work-firewall.sha256
+*.rdp
+*.har
+*.pcap
+*.pcapng
+*.dump
+*.sqlite*
+__pycache__/
+*.pyc
 .claude/
 .codex/
 .cursor/

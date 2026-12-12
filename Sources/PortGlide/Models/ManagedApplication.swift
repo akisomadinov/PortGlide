@@ -1,19 +1,108 @@
 import Foundation
 
+enum ProxyLaunchMode: Hashable {
+    case chromium
+    case jetBrains
+}
+
 struct ManagedApplication: Identifiable, Hashable {
     let id: String
     let name: String
     let binaryPath: String
+    let fallbackBinaryPaths: [String]
     let bundleIdentifier: String
+    let fallbackBundleIdentifiers: [String]
+    let processNames: [String]
     let systemImage: String
+    let proxyLaunchMode: ProxyLaunchMode
+
+    init(
+        id: String,
+        name: String,
+        binaryPath: String,
+        fallbackBinaryPaths: [String] = [],
+        bundleIdentifier: String,
+        fallbackBundleIdentifiers: [String] = [],
+        processNames: [String] = [],
+        systemImage: String,
+        proxyLaunchMode: ProxyLaunchMode = .chromium
+    ) {
+        self.id = id
+        self.name = name
+        self.binaryPath = binaryPath
+        self.fallbackBinaryPaths = fallbackBinaryPaths
+        self.bundleIdentifier = bundleIdentifier
+        self.fallbackBundleIdentifiers = fallbackBundleIdentifiers
+        self.processNames = processNames
+        self.systemImage = systemImage
+        self.proxyLaunchMode = proxyLaunchMode
+    }
+
+    var resolvedBinaryPath: String? {
+        ([binaryPath] + fallbackBinaryPaths).first {
+            FileManager.default.isExecutableFile(atPath: $0)
+        }
+    }
+
+    var resolvedApplicationBundlePath: String? {
+        guard let executable = resolvedBinaryPath else { return nil }
+        var url = URL(fileURLWithPath: executable)
+        while url.path != "/" {
+            if url.pathExtension == "app" { return url.path }
+            url.deleteLastPathComponent()
+        }
+        return nil
+    }
+
+    var allBundleIdentifiers: [String] {
+        [bundleIdentifier] + fallbackBundleIdentifiers
+    }
+
+    var supportsProxyRelaunch: Bool { id == "codex" || id == "opera" }
+
+    var displayName: String {
+        guard id == "codex", let path = resolvedApplicationBundlePath,
+              let name = Bundle(path: path)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String else { return name }
+        return name
+    }
+
+    var allProcessNames: [String] {
+        if !processNames.isEmpty { return processNames }
+        return ([binaryPath] + fallbackBinaryPaths).compactMap {
+            URL(fileURLWithPath: $0).lastPathComponent
+        }
+    }
+
+    static var installed: [ManagedApplication] {
+        supported.filter { $0.resolvedBinaryPath != nil }
+    }
 
     static let supported: [ManagedApplication] = [
+        ManagedApplication(
+            id: "rider",
+            name: "JetBrains Rider",
+            binaryPath: "/Applications/Rider.app/Contents/MacOS/rider",
+            bundleIdentifier: "com.jetbrains.rider",
+            processNames: ["rider"],
+            systemImage: "hammer",
+            proxyLaunchMode: .jetBrains
+        ),
         ManagedApplication(
             id: "codex",
             name: "Codex",
             binaryPath: "/Applications/Codex.app/Contents/MacOS/Codex",
+            fallbackBinaryPaths: ["/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"],
             bundleIdentifier: "com.openai.codex",
+            fallbackBundleIdentifiers: ["com.openai.chat"],
+            processNames: ["Codex", "ChatGPT"],
             systemImage: "chevron.left.forwardslash.chevron.right"
+        ),
+        ManagedApplication(
+            id: "opera",
+            name: "Opera",
+            binaryPath: "/Applications/Opera.app/Contents/MacOS/Opera",
+            bundleIdentifier: "com.operasoftware.Opera",
+            systemImage: "globe"
         ),
         ManagedApplication(
             id: "claude",
@@ -45,24 +134,51 @@ struct ManagedApplication: Identifiable, Hashable {
         )
     ]
 
-    static func proxyEnvironment(
+    func proxyEnvironment(
         for profile: ServerProfile,
-        base: [String: String] = ProcessInfo.processInfo.environment
+        base: [String: String] = ProcessInfo.processInfo.environment,
+        proxyURLOverride: String? = nil
     ) -> [String: String] {
         var environment = base
-        let proxyURL = "socks5h://127.0.0.1:\(profile.proxyPort)"
+        let proxyURL = proxyURLOverride ?? "socks5h://127.0.0.1:\(profile.proxyPort)"
+        let webProxy = id == "codex" ? (proxyURLOverride ?? "http://127.0.0.1:\(profile.systemProxyPort)") : proxyURL
         environment["ALL_PROXY"] = proxyURL
-        environment["HTTPS_PROXY"] = proxyURL
-        environment["HTTP_PROXY"] = proxyURL
+        environment["HTTPS_PROXY"] = webProxy
+        environment["HTTP_PROXY"] = webProxy
         environment["all_proxy"] = proxyURL
-        environment["https_proxy"] = proxyURL
-        environment["http_proxy"] = proxyURL
+        environment["https_proxy"] = webProxy
+        environment["http_proxy"] = webProxy
+        if id == "codex" { environment["NODE_USE_ENV_PROXY"] = "1" }
         environment["NO_PROXY"] = "localhost,127.0.0.1,::1,*.local"
         environment["no_proxy"] = "localhost,127.0.0.1,::1,*.local"
+
+        if proxyLaunchMode == .jetBrains {
+            let options = [
+                "-DsocksProxyHost=127.0.0.1",
+                "-DsocksProxyPort=\(profile.proxyPort)",
+                "-DsocksProxyVersion=5"
+            ].joined(separator: " ")
+            let existingOptions = environment["JAVA_TOOL_OPTIONS"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            environment["JAVA_TOOL_OPTIONS"] = existingOptions.map {
+                $0.isEmpty ? options : "\($0) \(options)"
+            } ?? options
+        }
+
         return environment
     }
 
-    static func launchArguments(for profile: ServerProfile) -> [String] {
-        ["--proxy-server=socks5://127.0.0.1:\(profile.proxyPort)"]
+    func launchArguments(for profile: ServerProfile, proxyURLOverride: String? = nil) -> [String] {
+        switch proxyLaunchMode {
+        case .chromium:
+            if id == "codex" {
+                let endpoint = proxyURLOverride ?? "http://127.0.0.1:\(profile.systemProxyPort)"
+                return ["--proxy-server=\(endpoint)", "--disable-quic"]
+            }
+            let endpoint = proxyURLOverride ?? "socks5://127.0.0.1:\(profile.proxyPort)"
+            return ["--proxy-server=\(endpoint)"]
+        case .jetBrains:
+            return []
+        }
     }
 }

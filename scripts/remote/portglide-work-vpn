@@ -1,0 +1,122 @@
+#!/usr/bin/python3 -I
+"""Pass one VPN identity from SSH stdin to systemd credentials in /run."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import signal
+import subprocess
+import sys
+import time
+
+UNIT = "portglide-work-vpn.service"
+STAGING = Path("/run/portglide-work-input")
+FILES = ("login", "private-key", "tls-auth")
+
+
+def validated(payload):
+    user, password, key, tls = (payload[k] for k in ("username", "password", "privateKey", "tlsAuth"))
+    if not all(isinstance(s, str) and s for s in (user, password, key, tls)):
+        raise ValueError()
+    if len(user.encode()) > 256 or len(password.encode()) > 1024 or any(c in user + password for c in "\r\n\0"):
+        raise ValueError()
+    if not re.fullmatch(r"-----BEGIN (RSA PRIVATE KEY|PRIVATE KEY)-----\s+[A-Za-z0-9+/=\s]+-----END \1-----", key):
+        raise ValueError()
+    block = re.search(r"-----BEGIN OpenVPN Static key V1-----\s+([0-9a-fA-F\s]+)-----END OpenVPN Static key V1-----", tls)
+    if not block or len("".join(block[1].split())) != 512:
+        raise ValueError()
+    return (user + "\n" + password + "\n", key + "\n", block[0] + "\n")
+
+
+def control(action):
+    return subprocess.run(["/usr/bin/systemctl", action, UNIT], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, check=False).returncode
+
+
+def clean():
+    for name in FILES:
+        (STAGING / name).unlink(missing_ok=True)
+    if STAGING.exists():
+        STAGING.rmdir()
+
+
+def ready():
+    if control("is-active") != 0:
+        return False
+    result = subprocess.run(["/usr/sbin/ip", "-j", "-4", "addr", "show", "dev", "pgwork0"],
+                            capture_output=True, check=False)
+    return result.returncode == 0 and any(link.get("addr_info") for link in json.loads(result.stdout))
+
+
+def await_tunnel(timeout=45):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if ready():
+            return True
+        if control("is-active") != 0:
+            return False
+        time.sleep(0.4)
+    return False
+
+
+def protected_memory():
+    kind = subprocess.check_output(["/usr/bin/findmnt", "-n", "-o", "FSTYPE", "-T", "/run"]).strip()
+    return kind == b"tmpfs" and len(Path("/proc/swaps").read_text().splitlines()) == 1
+
+
+def main():
+    if sys.argv[1:] == ["status"]:
+        return 0 if ready() else 1
+    if sys.argv[1:] == ["check"]:
+        if os.getuid() != 0:
+            return subprocess.run(["/usr/bin/sudo", "-n", "/usr/local/libexec/portglide-work-vpn", "check"],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        return 0 if protected_memory() and control_firewall_active() else 3
+    if os.getuid() != 0 or sys.argv[1:] not in (["start"], ["update"], ["stop"]):
+        return 2
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with open("/run/portglide-work-control.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        clean()
+        if sys.argv[1] == "stop":
+            return control("stop")
+        if not protected_memory() or not control_firewall_active():
+            return 3
+        raw = sys.stdin.buffer.read(32769)
+        if len(raw) > 32768:
+            return 2
+        files = validated(json.loads(raw))
+        if sys.argv[1] == "start" and ready():
+            return 0
+        STAGING.mkdir(mode=0o700)
+        try:
+            for name, value in zip(FILES, files):
+                with (STAGING / name).open("x") as handle:
+                    handle.write(value)
+            if control("restart") != 0 or not await_tunnel():
+                # Authentication is attempted once per user action.
+                control("stop")
+                return 4
+            return 0
+        finally:
+            clean()
+
+
+def control_firewall_active():
+    result = subprocess.run(["/usr/sbin/nft", "--stateless", "--numeric", "list", "table", "inet", "portglide_work"],
+                            capture_output=True, check=False)
+    expected = Path("/etc/portglide/work-firewall.sha256").read_text().strip()
+    return result.returncode == 0 and hashlib.sha256(result.stdout).hexdigest() == expected
+
+
+if __name__ == "__main__":
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda *_: sys.exit(1))
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        sys.exit(2)

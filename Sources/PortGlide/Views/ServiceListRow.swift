@@ -11,8 +11,21 @@ struct ServiceListRow: View {
     var secondaryAction: (() -> Void)?
     var primaryDisabled = false
 
+    @Environment(\.narrowPortGlideLayout) private var narrow
+
     var body: some View {
-        HStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                summary
+                if !narrow { Spacer(minLength: 4); actions }
+            }
+            if narrow { HStack { actions }.padding(.leading, 40) }
+        }
+        .padding(.vertical, narrow ? 5 : 10)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder private var summary: some View {
             Image(systemName: systemImage)
                 .font(.title3)
                 .foregroundStyle(.tint)
@@ -25,7 +38,9 @@ struct ServiceListRow: View {
                 StatusBadge(state: state)
             }
 
-            Spacer(minLength: 12)
+    }
+
+    @ViewBuilder private var actions: some View {
 
             if let secondaryTitle, let secondaryAction {
                 Button(secondaryTitle, action: secondaryAction)
@@ -40,9 +55,6 @@ struct ServiceListRow: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(isWorking || primaryDisabled)
             }
-        }
-        .padding(.vertical, 10)
-        .contentShape(Rectangle())
     }
 
     private var isWorking: Bool {

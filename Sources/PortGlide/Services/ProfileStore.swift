@@ -71,7 +71,9 @@ final class ProfileStore: ObservableObject {
         let data = try Data(contentsOf: url)
         let decoded = try JSONDecoder().decode([ServerProfile].self, from: data)
         guard !decoded.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-        return try decoded.map { try $0.validated() }
+        let valid = try decoded.map { try $0.validated() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return valid
     }
 
     private func write(_ profiles: [ServerProfile], to url: URL) throws {
@@ -80,6 +82,7 @@ final class ProfileStore: ObservableObject {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(profiles).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     private static var defaultFileURL: URL {

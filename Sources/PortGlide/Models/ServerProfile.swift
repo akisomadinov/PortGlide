@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 struct ServerProfile: Codable, Identifiable, Hashable {
     var id: UUID
@@ -6,11 +7,16 @@ struct ServerProfile: Codable, Identifiable, Hashable {
     var flag: String
     var sshAlias: String
     var proxyPort: Int
+    var systemProxyPort: Int
     var rdpLocalPort: Int
     var rdpTargetHost: String
     var rdpTargetPort: Int
     var remoteVPNService: String
     var vpnConfigPath: String
+    var deviceVPN: DeviceVPNSettings?
+    var remoteVPNIdentityPath: String?
+
+    var usesPrivateServerVPN: Bool { remoteVPNService == "portglide-work-vpn.service" }
 
     init(
         id: UUID = UUID(),
@@ -18,6 +24,7 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         flag: String,
         sshAlias: String,
         proxyPort: Int,
+        systemProxyPort: Int? = nil,
         rdpLocalPort: Int,
         rdpTargetHost: String,
         rdpTargetPort: Int = 3389,
@@ -29,6 +36,7 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         self.flag = flag
         self.sshAlias = sshAlias
         self.proxyPort = proxyPort
+        self.systemProxyPort = systemProxyPort ?? Self.defaultSystemProxyPort(for: proxyPort)
         self.rdpLocalPort = rdpLocalPort
         self.rdpTargetHost = rdpTargetHost
         self.rdpTargetPort = rdpTargetPort
@@ -42,20 +50,72 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         sshAlias: "my-vps",
         proxyPort: 1089,
         rdpLocalPort: 13389,
-        rdpTargetHost: "10.0.0.10",
+        rdpTargetHost: "192.0.2.10",
         remoteVPNService: "openvpn-client@client"
     )
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case flag
+        case sshAlias
+        case proxyPort
+        case systemProxyPort
+        case rdpLocalPort
+        case rdpTargetHost
+        case rdpTargetPort
+        case remoteVPNService
+        case vpnConfigPath
+        case deviceVPN
+        case remoteVPNIdentityPath
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        flag = try container.decode(String.self, forKey: .flag)
+        sshAlias = try container.decode(String.self, forKey: .sshAlias)
+        proxyPort = try container.decode(Int.self, forKey: .proxyPort)
+        systemProxyPort = try container.decodeIfPresent(Int.self, forKey: .systemProxyPort)
+            ?? Self.defaultSystemProxyPort(for: proxyPort)
+        rdpLocalPort = try container.decode(Int.self, forKey: .rdpLocalPort)
+        rdpTargetHost = try container.decode(String.self, forKey: .rdpTargetHost)
+        rdpTargetPort = try container.decode(Int.self, forKey: .rdpTargetPort)
+        remoteVPNService = try container.decode(String.self, forKey: .remoteVPNService)
+        deviceVPN = try container.decodeIfPresent(DeviceVPNSettings.self, forKey: .deviceVPN)
+        remoteVPNIdentityPath = try container.decodeIfPresent(String.self, forKey: .remoteVPNIdentityPath)
+        vpnConfigPath = try container.decode(String.self, forKey: .vpnConfigPath)
+    }
 
     func validated() throws -> ServerProfile {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { throw ProfileValidationError.emptyName }
-        guard Self.matches(sshAlias, pattern: #"^[A-Za-z0-9._-]+$"#) else {
+        guard Self.matches(sshAlias, pattern: #"^[A-Za-z0-9][A-Za-z0-9._-]*$"#) else {
             throw ProfileValidationError.invalidSSHAlias
         }
-        guard (1024...65535).contains(proxyPort), (1024...65535).contains(rdpLocalPort) else {
+        if usesPrivateServerVPN && (deviceVPN != nil || remoteVPNIdentityPath?.hasPrefix("/") != true) {
+            throw UserFacingError("Укажите локальный файл клиентского сертификата для VPN на VPS.")
+        }
+        let localPorts = [proxyPort, systemProxyPort, rdpLocalPort] + [deviceVPN?.relayPort].compactMap { $0 }
+        if let deviceVPN {
+            let hosts = Set((deviceVPN.workHosts ?? []) + [rdpTargetHost])
+            let aliases = deviceVPN.workAliases ?? [:]
+            let dnsLabel = #"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"#
+            guard Self.matches(deviceVPN.profileID, pattern: #"^[0-9]{1,32}$"#),
+                  (deviceVPN.workHosts ?? []).count <= 128,
+                  hosts.allSatisfy({ IPv4Address($0) != nil }),
+                  aliases.count <= 256, aliases.allSatisfy({ name, address in
+                      name.utf8.count <= 253 && !name.hasSuffix(".local")
+                          && name.contains(where: { $0.isLetter || $0 == "-" })
+                          && hosts.contains(address)
+                          && Self.matches(name, pattern: "^\(dnsLabel)(?:\\.\(dnsLabel))+$")
+                  }) else { throw ProfileValidationError.invalidDeviceVPN }
+        }
+        guard localPorts.allSatisfy({ (1024...65535).contains($0) }) else {
             throw ProfileValidationError.invalidLocalPort
         }
-        guard proxyPort != rdpLocalPort else { throw ProfileValidationError.duplicateLocalPort }
+        guard Set(localPorts).count == localPorts.count else { throw ProfileValidationError.duplicateLocalPort }
         guard Self.matches(rdpTargetHost, pattern: #"^[A-Za-z0-9._:-]+$"#) else {
             throw ProfileValidationError.invalidTargetHost
         }
@@ -80,6 +140,10 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         value.range(of: pattern, options: .regularExpression) != nil
     }
 
+    static func defaultSystemProxyPort(for proxyPort: Int) -> Int {
+        proxyPort <= 55535 ? proxyPort + 10000 : proxyPort - 10000
+    }
+
     var remoteVPNInstance: String? {
         let prefix = "openvpn-client@"
         guard remoteVPNService.hasPrefix(prefix) else { return nil }
@@ -98,15 +162,17 @@ enum ProfileValidationError: LocalizedError, Equatable {
     case invalidTargetHost
     case invalidTargetPort
     case invalidServiceName
+    case invalidDeviceVPN
 
     var errorDescription: String? {
         switch self {
         case .emptyName: return "Укажите название страны."
         case .invalidSSHAlias: return "SSH alias может содержать только буквы, цифры, точку, _ и -."
         case .invalidLocalPort: return "Локальные порты должны быть в диапазоне 1024…65535."
-        case .duplicateLocalPort: return "Для proxy и RDP нужны разные локальные порты."
+        case .duplicateLocalPort: return "Для SOCKS5, системного proxy и RDP нужны разные локальные порты."
         case .invalidTargetHost: return "Некорректный адрес RDP target."
         case .invalidTargetPort: return "RDP target port должен быть в диапазоне 1…65535."
+        case .invalidDeviceVPN: return "Проверьте ID профиля OpenVPN Connect, рабочие адреса и доменные имена."
         case .invalidServiceName: return "Некорректное имя удалённого VPN-сервиса."
         }
     }

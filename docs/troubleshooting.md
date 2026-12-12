@@ -1,5 +1,15 @@
 # Troubleshooting
 
+## Rider or NuGet cannot reach an internal GitLab
+
+Do not point Rider directly at the SOCKS5 port. Enable `Системный HTTP/HTTPS proxy` in PortGlide; Rider and NuGet then receive a normal HTTP proxy endpoint backed by the selected SOCKS5 tunnel. If Rider was already open, retry the connection or restart Rider after the macOS setting is active.
+
+An accepted token cannot fix a network timeout. Verify that SOCKS5 shows `Работает` and that the remote OpenVPN service provides a route to the internal GitLab address.
+
+## System proxy cannot be enabled
+
+PortGlide does not overwrite another enabled Web Proxy, Secure Web Proxy, SOCKS proxy, PAC configuration, auto-discovery setting, or saved authenticated proxy. Disable the conflicting configuration in macOS and retry. The HTTP bridge port must also be unused.
+
 ## Windows App reports `0x104`
 
 This error happens before Windows authentication. It does not mean that an old Windows session is occupied.

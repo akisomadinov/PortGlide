@@ -33,6 +33,7 @@ enum ConnectionState: Equatable {
 struct ProfileConnectionState {
     var ssh: ConnectionState = .idle
     var proxy: ConnectionState = .idle
+    var whatsApp: ConnectionState = .idle
     var systemProxy: ConnectionState = .idle
     var rdp: ConnectionState = .idle
     var remoteVPN: ConnectionState = .idle
@@ -59,6 +60,10 @@ final class TunnelController: ObservableObject {
     @Published private(set) var states: [ServerProfile.ID: ProfileConnectionState] = [:]
     @Published private(set) var applicationStates: [String: ConnectionState] = [:]
 
+    @Published private(set) var whatsAppOwner: UUID?
+    private let whatsAppProxy = WhatsAppProxy()
+    private var whatsAppTunnelPID: Int32?
+    private let whatsAppPreference = "whatsApp.enabledProfileID"
     private let runner = CommandRunner()
     private let credentialStore = VPNCredentialStore()
     private let deviceConnection = DeviceVPNConnection()
@@ -88,6 +93,10 @@ final class TunnelController: ObservableObject {
 
     func hasSystemProxySession(for profile: ServerProfile) -> Bool {
         systemProxyManager.hasSession(for: profile)
+    }
+
+    func isProfileInUse(_ profile: ServerProfile) -> Bool {
+        hasSystemProxySession(for: profile) || managesVPN(profile) || whatsAppOwner == profile.id
     }
 
     func checkSSH(_ rawProfile: ServerProfile) async {
@@ -123,6 +132,12 @@ final class TunnelController: ObservableObject {
             )
         } else if !state(for: profile).proxy.isWorking {
             update(profile.id, \.proxy, .idle)
+        }
+        if whatsAppOwner == profile.id, !state(for: profile).whatsApp.isWorking,
+           !state(for: profile).proxy.isWorking,
+           (!whatsAppProxy.isRunning || !state(for: profile).proxy.isActive || proxyPID != whatsAppTunnelPID) {
+            stopWhatsApp(profile)
+            update(profile.id, \.whatsApp, .failed("Соединение прервано. Включите прокси WhatsApp снова."))
         }
         if !state(for: profile).systemProxy.isWorking {
             let systemProxyState = await systemProxyManager.state(
@@ -190,6 +205,8 @@ final class TunnelController: ObservableObject {
     }
 
     func stopProxy(_ rawProfile: ServerProfile) async {
+        guard !state(for: rawProfile).whatsApp.isWorking else { return }
+        if whatsAppOwner == rawProfile.id { stopWhatsApp(rawProfile) }
         if systemProxyManager.hasSession(for: rawProfile) {
             await stopSystemProxy(rawProfile)
             guard !systemProxyManager.hasSession(for: rawProfile) else { return }
@@ -205,6 +222,56 @@ final class TunnelController: ObservableObject {
         }
         await stop(rawProfile, kind: "proxy", keyPath: \.proxy, port: rawProfile.proxyPort, marker: "-D")
         if await listenerPID(on: rawProfile.proxyPort) == nil { systemProxyManager.stopLocalBridge() }
+    }
+
+    func restoreWhatsApp(in profiles: [ServerProfile]) async {
+        guard let id = UserDefaults.standard.string(forKey: whatsAppPreference),
+              let profile = profiles.first(where: { $0.id.uuidString == id }),
+              whatsAppOwner == nil else { return }
+        await startWhatsApp(profile)
+    }
+
+    func startWhatsApp(_ rawProfile: ServerProfile) async {
+        guard whatsAppOwner == nil, !state(for: rawProfile).proxy.isWorking else { return }
+        whatsAppOwner = rawProfile.id
+        await perform(rawProfile, keyPath: \.whatsApp, working: "Запуск прокси WhatsApp…") { profile in
+            try WhatsAppChannel.validatePorts(for: profile)
+            for channel in WhatsAppChannel.allCases {
+                guard await self.listenerPID(on: channel.rawValue) == nil else {
+                    throw UserFacingError("Локальный порт \(channel.rawValue) занят. Освободите его и повторите.")
+                }
+            }
+            if await self.listenerPID(on: profile.proxyPort) == nil {
+                await self.startProxy(profile)
+            }
+            guard let pid = await self.listenerPID(on: profile.proxyPort),
+                  self.ownsProxy(pid, await self.processArguments(pid: pid), profile) else {
+                throw UserFacingError("Не удалось подтвердить SOCKS5 выбранного профиля.")
+            }
+            self.whatsAppTunnelPID = pid
+            try await self.whatsAppProxy.start(socksPort: profile.proxyPort) { [weak self] in
+                guard let self, self.whatsAppOwner == profile.id, self.whatsAppTunnelPID == pid,
+                      await self.listenerPID(on: profile.proxyPort) == pid else { return false }
+                let args = await self.processArguments(pid: pid)
+                return self.ownsProxy(pid, args, profile)
+            }
+            UserDefaults.standard.set(profile.id.uuidString, forKey: self.whatsAppPreference)
+            return .active("Прокси работает")
+        }
+        if !state(for: rawProfile).whatsApp.isActive {
+            whatsAppOwner = nil
+            whatsAppTunnelPID = nil
+            UserDefaults.standard.removeObject(forKey: whatsAppPreference)
+        }
+    }
+
+    func stopWhatsApp(_ profile: ServerProfile) {
+        guard whatsAppOwner == profile.id, !state(for: profile).whatsApp.isWorking else { return }
+        whatsAppProxy.stop()
+        whatsAppTunnelPID = nil
+        whatsAppOwner = nil
+        UserDefaults.standard.removeObject(forKey: whatsAppPreference)
+        update(profile.id, \.whatsApp, .idle)
     }
 
     func startSystemProxy(_ rawProfile: ServerProfile) async {

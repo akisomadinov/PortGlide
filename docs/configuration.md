@@ -31,6 +31,22 @@ PortGlide keeps loopback and local names in the macOS proxy exceptions. The sele
 
 Keep PortGlide open while the system proxy is active. Normal application termination is blocked until the setting is disabled; after a forced termination, reopen PortGlide to resume the bridge and then disable it normally.
 
+## WhatsApp Desktop
+
+Choose a profile in PortGlide and click **Включить** next to **WhatsApp** under **Подключения**. This starts SOCKS5 if necessary. Only one profile can own the two local ports at a time.
+
+In WhatsApp, open **Настройки → Хранилище и данные → Прокси-сервер**. Enter these values once.
+
+| Field | Value |
+| --- | --- |
+| Адрес прокси-сервера | 127.0.0.1 |
+| Порт чата | 5222 (leave the local TLS switch off) |
+| Порт медиа | 7777 |
+
+Save and enable the proxy in WhatsApp. Keep PortGlide open. It remembers the enabled profile on this Mac and restores the proxy when you reopen PortGlide. Switching off WhatsApp or SOCKS5 clears that preference. To stop using the proxy altogether, turn it off in WhatsApp as well.
+
+The [WhatsApp proxy](https://github.com/WhatsApp/proxy) handles chats and media. It does not cover calls. Other applications and system proxy settings are unaffected.
+
 ## Remote OpenVPN
 
 Specify the systemd unit in the profile, for example `openvpn-client@client`. If remote start/stop is required, allow only the exact commands through sudoers:
@@ -70,6 +86,7 @@ The following items can be controlled independently:
 - SSH
 - SOCKS5 Proxy
 - system HTTP/HTTPS proxy
+- WhatsApp proxy
 - applications launched through SOCKS5
 - local VPN profile
 - remote OpenVPN

@@ -194,13 +194,13 @@ enum SystemProxyError: LocalizedError, Equatable {
 @MainActor
 final class SystemProxyManager {
     private let runner: CommandRunner
-    private let bridge: HTTPProxyBridge
+    private let bridge: LocalProxyBridge
     private let stateURL: URL
     private var storedSession: StoredSystemProxySession?
 
     init(
         runner: CommandRunner = CommandRunner(),
-        bridge: HTTPProxyBridge = HTTPProxyBridge(),
+        bridge: LocalProxyBridge = LocalProxyBridge(),
         stateURL: URL? = nil
     ) {
         self.runner = runner

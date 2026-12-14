@@ -3,6 +3,7 @@ import SwiftUI
 enum InterfacePreferences {
     static let showSSH = "interface.showSSH"
     static let showSOCKS5 = "interface.showSOCKS5"
+    static let showWhatsApp = "interface.showWhatsApp"
     static let showSystemProxy = "interface.showSystemProxy"
     static let showApplications = "interface.showApplications"
     static let showLocalVPN = "interface.showLocalVPN"
@@ -15,7 +16,7 @@ enum InterfacePreferences {
     static let applicationOrder = "interface.applicationOrder"
     static let hiddenApplications = "interface.hiddenApplications"
     static let sections = ["connections", "work", "applications", "local"]
-    static let services = ["ssh", "socks", "system"]
+    static let services = ["ssh", "socks", "system", "whatsapp"]
     static let work = ["vpn", "desktop"]
 
     static func ordered(_ ids: [String], stored: String) -> [String] {

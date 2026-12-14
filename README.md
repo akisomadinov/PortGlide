@@ -15,6 +15,7 @@ PortGlide keeps multi-server connection workflows in one place. Select a server 
 - Multiple server and country profiles
 - SSH connectivity checks
 - Managed SOCKS5 tunnels with safe process ownership checks
+- Local chat and media proxy for WhatsApp Desktop through the selected SOCKS5 tunnel
 - One-click macOS HTTP/HTTPS proxy through the selected SOCKS5 tunnel
 - Independent remote OpenVPN start/stop controls
 - Server-side OpenVPN, a password update dialog, and device-only macOS Keychain storage

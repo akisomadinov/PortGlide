@@ -135,11 +135,22 @@ enum HTTPProxyBridgeError: LocalizedError, Equatable {
     }
 }
 
-final class HTTPProxyBridge {
-    private let queue = DispatchQueue(label: "io.portglide.http-proxy")
+enum ProxyMode {
+    case http
+    case whatsApp(WhatsAppChannel, verifyTunnel: @MainActor @Sendable () async -> Bool)
+}
+
+final class LocalProxyBridge {
+    private let mode: ProxyMode
+
+    init(mode: ProxyMode = .http) {
+        self.mode = mode
+    }
+
+    private let queue = DispatchQueue(label: "io.portglide.local-proxy")
     private let lock = NSLock()
     private var listener: NWListener?
-    private var sessions: [UUID: HTTPProxyClientSession] = [:]
+    private var sessions: [UUID: ProxyClientSession] = [:]
     private(set) var listenPort: Int?
     private(set) var socksPort: Int?
 
@@ -158,15 +169,20 @@ final class HTTPProxyBridge {
 
         guard let rawPort = UInt16(exactly: listenPort),
               let port = NWEndpoint.Port(rawValue: rawPort) else {
-            throw HTTPProxyBridgeError.listener("Некорректный порт HTTP bridge: \(listenPort).")
+            throw HTTPProxyBridgeError.listener("Некорректный порт прокси: \(listenPort).")
         }
         let parameters = NWParameters.tcp
+        if case .whatsApp = mode {
+            // Established sockets can linger in TIME_WAIT across an app restart.
+            // TunnelController checks for live listeners separately before binding.
+            parameters.allowLocalEndpointReuse = true
+        }
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
         let listener: NWListener
         do {
             listener = try NWListener(using: parameters)
         } catch {
-            throw HTTPProxyBridgeError.listener("Не удалось создать HTTP bridge: \(error.localizedDescription)")
+            throw HTTPProxyBridgeError.listener("Не удалось создать локальный прокси: \(error.localizedDescription)")
         }
 
         locked {
@@ -184,16 +200,16 @@ final class HTTPProxyBridge {
                 switch state {
                 case .ready:
                     gate.runOnce { continuation.resume() }
-                case let .failed(error):
+                case let .failed(error), let .waiting(error):
                     self?.stop()
                     gate.runOnce {
                         continuation.resume(throwing: HTTPProxyBridgeError.listener(
-                            "HTTP bridge не запустился на 127.0.0.1:\(listenPort): \(error.localizedDescription)"
+                            "Не удалось открыть 127.0.0.1:\(listenPort): \(error.localizedDescription)"
                         ))
                     }
                 case .cancelled:
                     gate.runOnce {
-                        continuation.resume(throwing: HTTPProxyBridgeError.listener("Запуск HTTP bridge отменён."))
+                        continuation.resume(throwing: HTTPProxyBridgeError.listener("Запуск прокси отменён."))
                     }
                 default:
                     break
@@ -204,7 +220,7 @@ final class HTTPProxyBridge {
     }
 
     func stop() {
-        let resources = locked { () -> (NWListener?, [HTTPProxyClientSession]) in
+        let resources = locked { () -> (NWListener?, [ProxyClientSession]) in
             let resources = (listener, Array(sessions.values))
             listener = nil
             listenPort = nil
@@ -218,8 +234,9 @@ final class HTTPProxyBridge {
 
     private func accept(_ connection: NWConnection, socksPort: Int) {
         let id = UUID()
-        let session = HTTPProxyClientSession(
+        let session = ProxyClientSession(
             client: connection,
+            mode: mode,
             socksPort: socksPort,
             queue: queue
         ) { [weak self] in
@@ -261,8 +278,11 @@ private final class CallbackGate: @unchecked Sendable {
     }
 }
 
-private final class HTTPProxyClientSession {
+// All mutable session state is confined to the listener's serial queue.
+private final class ProxyClientSession: @unchecked Sendable {
     private let client: NWConnection
+    private let mode: ProxyMode
+    private var httpRequest: HTTPProxyRequest?
     private let socksPort: Int
     private let queue: DispatchQueue
     private let onClose: () -> Void
@@ -272,11 +292,13 @@ private final class HTTPProxyClientSession {
 
     init(
         client: NWConnection,
+        mode: ProxyMode,
         socksPort: Int,
         queue: DispatchQueue,
         onClose: @escaping () -> Void
     ) {
         self.client = client
+        self.mode = mode
         self.socksPort = socksPort
         self.queue = queue
         self.onClose = onClose
@@ -289,13 +311,20 @@ private final class HTTPProxyClientSession {
             }
         }
         client.start(queue: queue)
-        receiveRequest()
+        switch mode {
+        case .http:
+            receiveRequest()
+        case let .whatsApp(channel, _):
+            do {
+                try connectUpstream(host: channel.host, port: channel.destinationPort)
+            } catch {
+                close()
+            }
+        }
     }
 
     func cancel() {
-        queue.async { [weak self] in
-            self?.close()
-        }
+        queue.async { self.close() }
     }
 
     private func receiveRequest() {
@@ -310,7 +339,9 @@ private final class HTTPProxyClientSession {
             }
             if requestBuffer.range(of: Data("\r\n\r\n".utf8)) != nil {
                 do {
-                    try connectUpstream(for: HTTPProxyRequest.parse(requestBuffer))
+                    let request = try HTTPProxyRequest.parse(requestBuffer)
+                    httpRequest = request
+                    try connectUpstream(host: request.targetHost, port: request.targetPort)
                 } catch {
                     sendClientError(status: 400, reason: "Bad Request")
                 }
@@ -324,7 +355,7 @@ private final class HTTPProxyClientSession {
         }
     }
 
-    private func connectUpstream(for request: HTTPProxyRequest) throws {
+    private func connectUpstream(host: String, port targetPort: Int) throws {
         guard let rawPort = UInt16(exactly: socksPort),
               let port = NWEndpoint.Port(rawValue: rawPort) else {
             throw HTTPProxyBridgeError.socks("Некорректный SOCKS5 port.")
@@ -335,7 +366,22 @@ private final class HTTPProxyClientSession {
             guard let self, !closed else { return }
             switch state {
             case .ready:
-                negotiateSOCKS(request)
+                switch mode {
+                case .http:
+                    negotiateSOCKS(host: host, port: targetPort)
+                case let .whatsApp(_, verifyTunnel):
+                    // Check after connecting, before handing any bytes to a reused local port.
+                    Task { [weak self] in
+                        let verified = await verifyTunnel()
+                        self?.queue.async { [weak self] in
+                            guard let self, !closed else { return }
+                            guard verified else { close(); return }
+                            negotiateSOCKS(host: host, port: targetPort)
+                        }
+                    }
+                }
+            case .waiting:
+                if case .whatsApp = mode { close() }
             case .failed:
                 sendClientError(status: 502, reason: "Bad Gateway")
             default:
@@ -345,7 +391,7 @@ private final class HTTPProxyClientSession {
         upstream.start(queue: queue)
     }
 
-    private func negotiateSOCKS(_ request: HTTPProxyRequest) {
+    private func negotiateSOCKS(host: String, port: Int) {
         guard let upstream else { return }
         upstream.send(content: SOCKS5Protocol.greeting, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
@@ -359,17 +405,14 @@ private final class HTTPProxyClientSession {
                     return
                 }
                 do {
-                    let connectRequest = try SOCKS5Protocol.connectRequest(
-                        host: request.targetHost,
-                        port: request.targetPort
-                    )
+                    let connectRequest = try SOCKS5Protocol.connectRequest(host: host, port: port)
                     upstream.send(content: connectRequest, completion: .contentProcessed { [weak self] error in
                         guard let self else { return }
                         guard error == nil else {
                             sendClientError(status: 502, reason: "Bad Gateway")
                             return
                         }
-                        receiveSOCKSReply(for: request)
+                        receiveSOCKSReply()
                     })
                 } catch {
                     sendClientError(status: 502, reason: "Bad Gateway")
@@ -378,7 +421,7 @@ private final class HTTPProxyClientSession {
         })
     }
 
-    private func receiveSOCKSReply(for request: HTTPProxyRequest) {
+    private func receiveSOCKSReply() {
         guard let upstream else { return }
         receiveExactly(4, from: upstream) { [weak self] prefix in
             guard let self,
@@ -390,9 +433,9 @@ private final class HTTPProxyClientSession {
             }
             switch prefix[3] {
             case 0x01:
-                receiveExactly(6, from: upstream) { [weak self] _ in self?.beginRelay(request) }
+                receiveExactly(6, from: upstream) { [weak self] _ in self?.beginRelay() }
             case 0x04:
-                receiveExactly(18, from: upstream) { [weak self] _ in self?.beginRelay(request) }
+                receiveExactly(18, from: upstream) { [weak self] _ in self?.beginRelay() }
             case 0x03:
                 receiveExactly(1, from: upstream) { [weak self] lengthData in
                     guard let self, let length = lengthData.first else {
@@ -400,7 +443,7 @@ private final class HTTPProxyClientSession {
                         return
                     }
                     receiveExactly(Int(length) + 2, from: upstream) { [weak self] _ in
-                        self?.beginRelay(request)
+                        self?.beginRelay()
                     }
                 }
             default:
@@ -409,8 +452,16 @@ private final class HTTPProxyClientSession {
         }
     }
 
-    private func beginRelay(_ request: HTTPProxyRequest) {
+    private func beginRelay() {
         guard let upstream else { return }
+        if case .whatsApp = mode {
+            relay(from: client, to: upstream)
+            relay(from: upstream, to: client)
+            return
+        }
+        guard let request = httpRequest else { close(); return }
+        httpRequest = nil
+        requestBuffer.removeAll()
         let initialPayload = request.isConnect
             ? Data("HTTP/1.1 200 Connection Established\r\nProxy-Agent: PortGlide\r\n\r\n".utf8)
             : request.upstreamPayload
@@ -451,31 +502,15 @@ private final class HTTPProxyClientSession {
         from connection: NWConnection,
         completion: @escaping (Data) -> Void
     ) {
-        var buffer = Data()
-        var receiveMore: (() -> Void)?
-        receiveMore = { [weak self] in
+        connection.receive(minimumIncompleteLength: count, maximumLength: count) { [weak self] data, _, _, error in
             guard let self, !closed else { return }
-            connection.receive(
-                minimumIncompleteLength: 1,
-                maximumLength: count - buffer.count
-            ) { [weak self] data, _, complete, error in
-                guard let self, !closed else { return }
-                if let data {
-                    buffer.append(data)
-                }
-                if buffer.count == count {
-                    completion(buffer)
-                } else if complete || error != nil {
-                    close()
-                } else {
-                    receiveMore?()
-                }
-            }
+            guard error == nil, let data, data.count == count else { close(); return }
+            completion(data)
         }
-        receiveMore?()
     }
 
     private func sendClientError(status: Int, reason: String) {
+        guard case .http = mode else { close(); return }
         let response = Data("HTTP/1.1 \(status) \(reason)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8)
         client.send(content: response, completion: .contentProcessed { [weak self] _ in
             self?.close()

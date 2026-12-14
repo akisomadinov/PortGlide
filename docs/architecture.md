@@ -14,6 +14,8 @@ The system proxy is a local HTTP/HTTPS bridge layered over the selected SOCKS5 t
 
 Stopping SOCKS5 first triggers restoration of the system proxy. Profiles with an active system-proxy session cannot be edited or removed, and normal application termination is blocked so macOS is not intentionally left pointing at a stopped in-process bridge.
 
+The WhatsApp bridge listens only on 127.0.0.1. Chat traffic on port 5222 goes to g.whatsapp.net on port 5222, and media traffic on port 7777 goes to whatsapp.net on port 443. Each connection verifies the SOCKS5 process and profile before sending any bytes. PortGlide passes the destination name to SOCKS5 and closes failed connections without a direct fallback. It does not log the traffic or terminate media TLS. The only persisted WhatsApp preference is a local profile UUID.
+
 Remote OpenVPN controls call a validated service name through `sudo -n systemctl start|stop`. Starting OpenVPN does not start RDP. Opening an RDP client is a separate user action.
 
 The optional device-local VPN uses the Mac’s OpenVPN Connect profile. The native client prompts for the password. A loopback listener forwards encrypted datagrams over the SSH session to a fixed public VPN gateway. The desktop socket opens on the interface reported by that native session.

@@ -16,6 +16,7 @@ struct PortGlideApp: App {
                 .environmentObject(tunnelController)
                 .preferredColorScheme(InterfacePreferences.scheme(scheme))
                 .onAppear { appDelegate.controller = tunnelController }
+                .task { await tunnelController.restoreWhatsApp(in: profileStore.profiles) }
         }
         .defaultSize(width: 640, height: 600)
         .windowStyle(.titleBar)

@@ -68,9 +68,9 @@ struct ContentView: View {
             .tag(profile.id)
             .contextMenu {
                 Button("Редактировать") { editedProfile = profile }
-                    .disabled(controller.hasSystemProxySession(for: profile) || controller.managesVPN(profile))
+                    .disabled(controller.isProfileInUse(profile))
                 Button("Удалить", role: .destructive) { profileToDelete = profile }
-                    .disabled(controller.hasSystemProxySession(for: profile) || controller.managesVPN(profile))
+                    .disabled(controller.isProfileInUse(profile))
             }
         }
         .navigationTitle("Страны")
@@ -81,7 +81,7 @@ struct ContentView: View {
                     Button("Восстановить пример профиля") {
                         try? store.resetDefaults()
                     }
-                    .disabled(SystemProxyManager.hasPersistedSession || controller.activeDeviceProfile != nil)
+                    .disabled(SystemProxyManager.hasPersistedSession || controller.activeDeviceProfile != nil || controller.whatsAppOwner != nil)
                 } label: {
                     Label("Дополнительно", systemImage: "ellipsis.circle")
                 }

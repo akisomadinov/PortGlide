@@ -6,6 +6,7 @@ struct InterfaceSettingsView: View {
     @AppStorage(InterfacePreferences.colorScheme) private var scheme = "system"
     @AppStorage(InterfacePreferences.showSSH) private var showSSH = true
     @AppStorage(InterfacePreferences.showSOCKS5) private var showSOCKS5 = true
+    @AppStorage(InterfacePreferences.showWhatsApp) private var showWhatsApp = true
     @AppStorage(InterfacePreferences.showSystemProxy) private var showSystemProxy = true
     @AppStorage(InterfacePreferences.showApplications) private var showApplications = true
     @AppStorage(InterfacePreferences.showLocalVPN) private var showLocalVPN = true
@@ -47,10 +48,12 @@ struct InterfaceSettingsView: View {
                 }
                 Section("Подключения") {
                     preferenceRows("services", ids: InterfacePreferences.services, order: $services,
-                                   titles: ["ssh": "SSH", "socks": "SOCKS5", "system": "Системный прокси"]) { id in
+                                   titles: ["ssh": "SSH", "socks": "SOCKS5", "system": "Системный прокси",
+                                            "whatsapp": "WhatsApp"]) { id in
                         switch id {
                         case "ssh": return $showSSH
                         case "socks": return $showSOCKS5
+                        case "whatsapp": return $showWhatsApp
                         default: return $showSystemProxy
                         }
                     }
@@ -78,6 +81,7 @@ struct InterfaceSettingsView: View {
                     showSSH = true
                     showSOCKS5 = true
                     showSystemProxy = true
+                    showWhatsApp = true
                     showApplications = true
                     showLocalVPN = true
                     showVPN = true

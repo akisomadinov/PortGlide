@@ -10,6 +10,7 @@ struct ProfileDetailView: View {
 
     @AppStorage(InterfacePreferences.showSSH) private var showSSH = true
     @AppStorage(InterfacePreferences.showSOCKS5) private var showSOCKS5 = true
+    @AppStorage(InterfacePreferences.showWhatsApp) private var showWhatsApp = true
     @AppStorage(InterfacePreferences.showSystemProxy) private var showSystemProxy = true
     @AppStorage(InterfacePreferences.showApplications) private var showApplications = true
     @AppStorage(InterfacePreferences.showLocalVPN) private var showLocalVPN = true
@@ -46,6 +47,7 @@ struct ProfileDetailView: View {
                                 switch item {
                                 case "ssh": sshRow
                                 case "socks": proxyRow
+                                case "whatsapp": whatsAppRow
                                 default: systemProxyRow
                                 }
                             }
@@ -89,12 +91,12 @@ struct ProfileDetailView: View {
             Button("Вид", systemImage: "eye") { showsInterfaceSettings = true }
                 .help("Вид и порядок")
             Button("Профиль", systemImage: "slider.horizontal.3", action: onEdit)
-                .disabled(controller.hasSystemProxySession(for: profile) || controller.managesVPN(profile))
+                .disabled(controller.isProfileInUse(profile))
         }
     }
 
     private var connectionIDs: [String] {
-        let visible = ["ssh": showSSH, "socks": showSOCKS5, "system": showSystemProxy]
+        let visible = ["ssh": showSSH, "socks": showSOCKS5, "system": showSystemProxy, "whatsapp": showWhatsApp]
         return InterfacePreferences.ordered(InterfacePreferences.services, stored: serviceOrder)
             .filter { visible[$0] == true }
     }
@@ -151,8 +153,27 @@ struct ProfileDetailView: View {
                         await controller.startProxy(profile)
                     }
                 }
-            }
+            },
+            primaryDisabled: connectionState.whatsApp.isWorking
         )
+    }
+
+    private var whatsAppRow: some View {
+        let inUse = controller.whatsAppOwner.map { $0 != profile.id } ?? false
+        let enabled = connectionState.whatsApp.isActive
+        return ServiceListRow(
+            title: "WhatsApp",
+            subtitle: "127.0.0.1 · Чат \(WhatsAppChannel.chat.rawValue) · Медиа \(WhatsAppChannel.media.rawValue)",
+            systemImage: "message",
+            state: inUse ? .ready("Включено в другом профиле") : connectionState.whatsApp,
+            primaryTitle: enabled ? "Выключить" : "Включить",
+            primaryAction: {
+                if enabled { controller.stopWhatsApp(profile) }
+                else { Task { await controller.startWhatsApp(profile) } }
+            },
+            primaryDisabled: inUse || connectionState.proxy.isWorking
+        )
+        .help("В WhatsApp укажите адрес 127.0.0.1 и порты из этой строки. Для чата оставьте TLS выключенным. Прокси не поддерживает звонки.")
     }
 
     private var systemProxyRow: some View {

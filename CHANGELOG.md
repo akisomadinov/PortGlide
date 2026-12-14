@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a dedicated WhatsApp switch for local chat and media forwarding through a verified SOCKS5 tunnel.
 - Add device-local VPN relaying and private server VPN sessions with credentials supplied over SSH stdin.
 - Add configurable work-host routing, application ordering, visibility, color scheme, and compact window layouts.
 - Launch supported managed applications through LaunchServices with proxy settings.

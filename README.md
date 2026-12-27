@@ -24,10 +24,17 @@ PortGlide keeps multi-server connection workflows in one place. Select a server 
 - Local `.ovpn` handoff to an installed VPN client
 - Certificate files remain outside the repository and application profile store
 
+## Download macOS app
+
+Download the application archive from [GitHub Releases](https://github.com/akisomadinov/PortGlide/releases/latest), extract `PortGlide.app`, and place it in Applications. Configure your own SSH aliases and connection profiles after installation. No connection profiles or credentials are bundled.
+
+The downloadable app uses an ad hoc code signature and is not Apple-notarized. macOS may require additional verification before launch.
+
 ## Requirements
 
 - macOS 14 or newer
-- Swift 5.10 or newer
+- Apple Command Line Tools with Python 3 for the local proxy helpers
+- Swift 5.10 or newer (for building from source)
 - SSH aliases configured in `~/.ssh/config`
 - Optional: Windows App or another `.rdp` client
 - Optional: an OpenVPN client associated with `.ovpn` files

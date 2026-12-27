@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
 
-- Require local process consent for proxy and RDP access; use private direct SSH streams without reusable control sockets.
+- Offer a one-time choice to trust applications of the current macOS account or approve applications individually. Remember approvals for verified signed application versions and profiles.
+- Verify local peer ownership for proxy and RDP access; use private direct SSH streams without reusable control sockets.
 - Isolate profile bridges, fail closed on upstream loss, validate single-transaction HTTP framing, and route registered work destinations only through the work backend.
 - Verify Discord helper resources before administrative authorization, secure local profile and proxy state files, remove deleted profiles’ Keychain entries, and bound process and VPN helper operations.
 - Preserve legacy profiles during validation changes and allow recovery of saved network settings even when a profile is unavailable.

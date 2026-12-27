@@ -1,0 +1,5 @@
+# These exact historical matches are reviewed public SHA-256 digests of the three Discord Python resources.
+# They are not Discord credentials. New revisions and other findings continue to be scanned.
+5ef30e617981330c2c3d18019a7d98c44f67dbd4:Sources/PortGlide/Services/DiscordHelperIntegrity.swift:discord-api-token:10
+5ef30e617981330c2c3d18019a7d98c44f67dbd4:Sources/PortGlide/Services/DiscordHelperIntegrity.swift:discord-api-token:11
+5ef30e617981330c2c3d18019a7d98c44f67dbd4:Sources/PortGlide/Services/DiscordHelperIntegrity.swift:discord-api-token:12

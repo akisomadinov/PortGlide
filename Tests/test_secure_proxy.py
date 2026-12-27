@@ -54,9 +54,17 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
                 writer.write(b"\x05\x01\x00\x03" + bytes([len(address)]) + address + b"\x01\xbb")
                 await writer.drain()
                 self.assertEqual((await asyncio.wait_for(reader.readexactly(10), 3))[:2], b"\x05\x01")
+            except ConnectionError:
+                # Denial can close normally or reset an unread greeting; both must block the backend.
+                if not denied:
+                    raise
             finally:
                 writer.close()
-                await writer.wait_closed()
+                try:
+                    await writer.wait_closed()
+                except ConnectionError:
+                    if not denied:
+                        raise
 
     async def test_unapproved_client_never_reaches_backend(self):
         backend = Mock(connect=AsyncMock())

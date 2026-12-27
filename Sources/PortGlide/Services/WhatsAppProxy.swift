@@ -26,12 +26,16 @@ final class WhatsAppProxy {
         bridges.count == WhatsAppChannel.allCases.count && bridges.allSatisfy(\.isRunning)
     }
 
-    func start(socksPort: Int, verifyUpstream: @escaping ProxyUpstreamVerifier,
+    func start(socksPort: Int, profileID: UUID, verifyUpstream: @escaping ProxyUpstreamVerifier,
                verifyTunnel: @escaping @MainActor @Sendable () async -> Bool) async throws {
         guard bridges.isEmpty else { throw UserFacingError("Прокси WhatsApp уже запущен.") }
         do {
             for channel in WhatsAppChannel.allCases {
-                let bridge = LocalProxyBridge(mode: .whatsApp(channel, verifyTunnel: verifyTunnel), verifyUpstream: verifyUpstream)
+                let scope = "proxy:\(profileID.uuidString.lowercased())"
+                let bridge = LocalProxyBridge(mode: .whatsApp(channel, verifyTunnel: verifyTunnel), verifyUpstream: verifyUpstream,
+                                              authorizePeer: { endpoint, port in
+                    await LocalPeerAccess.shared.authorize(endpoint, listenerPort: port, scope: scope)
+                })
                 bridges.append(bridge)
                 try await bridge.start(listenPort: channel.rawValue, socksPort: socksPort)
             }

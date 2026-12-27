@@ -15,6 +15,7 @@ final class DeviceSOCKS {
         var profileID: String?
         var hosts: [String] = []
         var desktop: Desktop?
+        var approvalScope: String?
     }
     private var sessions: [Key: Session] = [:]
 
@@ -49,6 +50,7 @@ final class DeviceSOCKS {
                 config.hosts = Set((profile.serverWorkHosts ?? []) + [profile.rdpTargetHost]).sorted()
             }
         }
+        config.approvalScope = "\(kind.rawValue):\(profile.id.uuidString.lowercased())"
         return config
     }
 

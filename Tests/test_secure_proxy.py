@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -24,6 +24,66 @@ class PeerTests(unittest.TestCase):
         self.assertEqual(peer.socket_owner(output, 1234, 4321, 501), 100)
         self.assertIsNone(peer.socket_owner(output, 1234, 4321, 502))
         self.assertIsNone(peer.socket_owner(output + "p102\nu501\nn127.0.0.1:1234->127.0.0.1:4321\n", 1234, 4321, 501))
+
+    def test_account_policy_file_is_opt_in_and_rejects_unsafe_mode(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp, patch.object(peer, "APPROVALS", Path(tmp) / "approvals"):
+            path = Path(tmp) / "proxy-access-policy"
+            self.assertFalse(peer.trusts_current_user())
+            path.write_bytes(b"trust-current-user\n")
+            os.chmod(path, 0o600)
+            self.assertTrue(peer.trusts_current_user())
+            os.chmod(path, 0o644)
+            self.assertFalse(peer.trusts_current_user())
+            os.chmod(path, 0o600)
+            path.write_bytes(b"confirm-applications\n")
+            self.assertFalse(peer.trusts_current_user())
+            path.unlink()
+            path.symlink_to("missing")
+            self.assertFalse(peer.trusts_current_user())
+
+    def test_trust_current_user_skips_dialog_but_rejects_unverified_and_replaced_peer(self):
+        identity = (100, 1, 0, "/usr/bin/example")
+        replacement = (100, 2, 0, "/usr/bin/example")
+        sockets = (("127.0.0.1", 1234), ("127.0.0.1", 4321))
+        authority = peer.PeerAuthority()
+        with patch.object(peer, "peer_pid", return_value=100), patch.object(peer, "trusts_current_user", return_value=True), patch.object(peer, "prompt") as prompt:
+            with patch.object(peer, "process_identity", return_value=identity):
+                self.assertTrue(authority.authorize(*sockets))
+            with patch.object(peer, "process_identity", return_value=None):
+                self.assertFalse(authority.authorize(*sockets))
+            with patch.object(peer, "process_identity", side_effect=[identity, replacement]):
+                self.assertFalse(authority.authorize(*sockets))
+            authority.cancel()
+            with patch.object(peer, "process_identity", return_value=identity):
+                self.assertFalse(authority.authorize(*sockets))
+            prompt.assert_not_called()
+
+    def test_signed_app_approval_survives_pid_change_and_preserves_scope(self):
+        scope = "proxy:00000000-0000-0000-0000-000000000001"
+        path = "/Applications/Example.app/Contents/MacOS/Example"
+        signatures = {100: "a" * 40, 101: "a" * 40, 102: "b" * 40}
+        identities = {pid: (pid, pid, 0, path) for pid in signatures}
+        current = [100]
+
+        def codesign(args, **kwargs):
+            digest = signatures[int(args[-1])]
+            return subprocess.CompletedProcess(args, 0, "", f"CodeDirectory flags=0x10000(runtime)\nIdentifier=example\nTeamIdentifier=ABCDEFGHIJ\nCDHash={digest}\n")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(peer, "APPROVALS", Path(tmp) / "approvals"), \
+                patch.object(peer, "peer_pid", side_effect=lambda *args: current[0]), \
+                patch.object(peer, "process_identity", side_effect=lambda pid: identities.get(pid)), \
+                patch.object(peer.subprocess, "run", side_effect=codesign), \
+                patch.object(peer, "prompt", side_effect=[True, False, False]) as prompt:
+            sockets = (("127.0.0.1", 1234), ("127.0.0.1", 4321))
+            self.assertTrue(peer.PeerAuthority(scope=scope).authorize(*sockets))
+            current[0] = 101
+            self.assertTrue(peer.PeerAuthority(scope=scope).authorize(*sockets))
+            self.assertEqual(prompt.call_count, 1)
+            self.assertFalse(peer.PeerAuthority(scope=scope.replace("proxy:", "rdp:")).authorize(*sockets))
+            current[0] = 102
+            self.assertFalse(peer.PeerAuthority(scope=scope).authorize(*sockets))
+            self.assertEqual(prompt.call_count, 3)
 
     @unittest.skipUnless(sys.platform == "darwin", "Darwin socket ownership")
     def test_actual_loopback_peer_is_current_process(self):

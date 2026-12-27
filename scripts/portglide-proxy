@@ -384,7 +384,7 @@ async def main():
         raise ValueError("Invalid profile")
     stopped = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
-    authority = PeerAuthority(os.getppid())
+    authority = PeerAuthority(os.getppid(), scope=config.get("approvalScope"))
     backend = SSHBackend(alias)
     work_backend = SSHBackend(work_alias) if work_alias else None
     reader = asyncio.StreamReader()

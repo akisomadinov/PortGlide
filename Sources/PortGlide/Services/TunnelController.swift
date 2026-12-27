@@ -281,7 +281,7 @@ final class TunnelController: ObservableObject {
                 throw UserFacingError("Не удалось подтвердить SOCKS5 выбранного профиля.")
             }
             self.whatsAppTunnelPID = pid
-            try await self.whatsAppProxy.start(socksPort: profile.proxyPort, verifyUpstream: self.upstreamVerifier(profile)) { [weak self] in
+            try await self.whatsAppProxy.start(socksPort: profile.proxyPort, profileID: profile.id, verifyUpstream: self.upstreamVerifier(profile)) { [weak self] in
                 guard let self, self.whatsAppOwner == profile.id, self.whatsAppTunnelPID == pid,
                       await self.listenerPID(on: profile.proxyPort) == pid else { return false }
                 return self.ownsProxy(pid, profile)

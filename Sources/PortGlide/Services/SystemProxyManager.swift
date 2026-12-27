@@ -236,7 +236,10 @@ final class SystemProxyManager {
             bridges.removeValue(forKey: profile.id)
         }
         if hasSession(for: profile) { orphanGuard?.stop(); orphanGuard = nil }
-        let bridge = LocalProxyBridge(verifyUpstream: verify)
+        let scope = "proxy:\(profile.id.uuidString.lowercased())"
+        let bridge = LocalProxyBridge(verifyUpstream: verify, authorizePeer: { endpoint, port in
+            await LocalPeerAccess.shared.authorize(endpoint, listenerPort: port, scope: scope)
+        })
         let startup = Task {
             try Task.checkCancellation()
             try await bridge.start(listenPort: profile.systemProxyPort, socksPort: profile.proxyPort)

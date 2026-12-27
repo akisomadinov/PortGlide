@@ -8,6 +8,7 @@ struct PortGlideApp: App {
     @StateObject private var tunnelController = TunnelController()
 
     @AppStorage(InterfacePreferences.colorScheme) private var scheme = "system"
+    @State private var trustCurrentUser = PeerAccessPolicy.trustsCurrentUser
 
     var body: some Scene {
         WindowGroup {
@@ -17,6 +18,7 @@ struct PortGlideApp: App {
                 .preferredColorScheme(InterfacePreferences.scheme(scheme))
                 .onAppear { appDelegate.controller = tunnelController }
                 .task {
+                    configureProxyAccessIfNeeded()
                     await tunnelController.restoreSystemProxyGuard(in: profileStore.profiles)
                     await tunnelController.restoreWhatsApp(in: profileStore.profiles)
                 }
@@ -26,10 +28,42 @@ struct PortGlideApp: App {
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .appSettings) {
+                Toggle("Доверять текущему пользователю", isOn: Binding(get: { trustCurrentUser }, set: setProxyTrust))
+                Button("Сбросить сохранённые разрешения прокси") {
+                    do { try PeerApprovals.reset() }
+                    catch {
+                        let alert = NSAlert(error: error)
+                        alert.runModal()
+                    }
+                }
+            }
             CommandGroup(after: .windowSize) {
                 Button("Уменьшить окно") { resizeWindow(by: -1) }.keyboardShortcut("-", modifiers: .command)
                 Button("Увеличить окно") { resizeWindow(by: 1) }.keyboardShortcut("=", modifiers: .command)
             }
+        }
+    }
+
+    @MainActor
+    private func configureProxyAccessIfNeeded() {
+        guard !PeerAccessPolicy.configured else { return }
+        let alert = NSAlert()
+        alert.messageText = "Доступ к PortGlide"
+        alert.informativeText = "Разрешить приложениям текущего пользователя macOS пользоваться локальными прокси и RDP-туннелем, когда он включён? Выбор сохраняется. Его можно изменить в меню PortGlide."
+        alert.addButton(withTitle: "Разрешить")
+        alert.addButton(withTitle: "Спрашивать для приложений")
+        setProxyTrust(alert.runModal() == .alertFirstButtonReturn)
+    }
+
+    @MainActor
+    private func setProxyTrust(_ enabled: Bool) {
+        do {
+            try PeerAccessPolicy.setTrustCurrentUser(enabled)
+            trustCurrentUser = enabled
+        } catch {
+            let alert = NSAlert(error: error)
+            alert.runModal()
         }
     }
 

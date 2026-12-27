@@ -109,6 +109,37 @@ import Testing
                                       source: 1111, destination: 2222, uid: 501) == nil)
 }
 
+@Test func accountTrustModeRequiresExplicitStoredChoice() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let file = root.appendingPathComponent("proxy-access-policy")
+    #expect(PeerAccessPolicy.mode(at: file) == nil)
+    try PrivateFile.write(Data("trust-current-user\n".utf8), to: file)
+    #expect(PeerAccessPolicy.mode(at: file) == true)
+    try PrivateFile.write(Data("confirm-applications\n".utf8), to: file)
+    #expect(PeerAccessPolicy.mode(at: file) == false)
+    try PrivateFile.write(Data("unexpected".utf8), to: file)
+    #expect(PeerAccessPolicy.mode(at: file) == nil)
+}
+
+@Test func signedPermissionsAreBoundToCodeVersionAndProfile() {
+    let scope = "proxy:00000000-0000-0000-0000-000000000001"
+    let path = "/Applications/Example.app/Contents/MacOS/Example"
+    let signature = """
+    CodeDirectory flags=0x10000(runtime)
+    Identifier=example
+    TeamIdentifier=ABCDEFGHIJ
+    CDHash=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    """
+    let key = LocalPeerAccess.signedApprovalKey(path: path, signature: signature, scope: scope)
+    #expect(key == "proxy-202286d8ff1913ea068c65aa27208904cc3963430029287efbca79541fd8a0a9")
+    #expect(key == LocalPeerAccess.signedApprovalKey(path: path, signature: signature, scope: scope))
+    #expect(key != LocalPeerAccess.signedApprovalKey(path: path, signature: signature.replacingOccurrences(of: "aaaaaaaa", with: "bbbbbbbb"), scope: scope))
+    #expect(key != LocalPeerAccess.signedApprovalKey(path: path, signature: signature, scope: scope.replacingOccurrences(of: "proxy:", with: "rdp:")))
+    #expect(LocalPeerAccess.signedApprovalKey(path: "/usr/bin/python3", signature: signature, scope: scope) == nil)
+    #expect(LocalPeerAccess.signedApprovalKey(path: path, signature: signature.replacingOccurrences(of: "ABCDEFGHIJ", with: "not set"), scope: scope) == nil)
+}
+
 @Test func rejectsAmbiguousHTTPAuthorities() {
     for target in ["[::1]:bad", "[::1]junk", ":443", "-option:443"] {
         let request = Data("CONNECT \(target) HTTP/1.1\r\n\r\n".utf8)

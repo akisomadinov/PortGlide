@@ -24,6 +24,14 @@ struct ProfileEditor: View {
                 }
                 Section("SOCKS5 proxy") {
                     TextField("Локальный порт", value: $draft.proxyPort, format: .number)
+                    TextField(
+                        "SSH alias для прокси",
+                        text: Binding(get: { draft.proxySSHAlias ?? "" }, set: { draft.proxySSHAlias = $0 }),
+                        prompt: Text(draft.sshAlias)
+                    )
+                    Text("Отдельный SSH-профиль для личного прокси. Если поле пустое, используется основной SSH alias.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Section("Системный HTTP/HTTPS proxy") {
                     TextField("Локальный порт bridge", value: $draft.systemProxyPort, format: .number)

@@ -60,6 +60,7 @@ mkdir -p "${MACOS_DIR}"
 cp "${SWIFT_BUILD_DIR}/release/PortGlide" "${EXECUTABLE_PATH}"
 mkdir -p "${CONTENTS}/Resources"
 cp "${ROOT_DIR}/scripts/portglide-proxy" "${ROOT_DIR}/scripts/portglide-vpn-relay" "${ROOT_DIR}/scripts/portglide_desktop.py" "${CONTENTS}/Resources/"
+cp "${ROOT_DIR}/scripts/discord_voice.py" "${ROOT_DIR}/scripts/discord_route.py" "${ROOT_DIR}/scripts/discord_relay.py" "${CONTENTS}/Resources/"
 cp "${ROOT_DIR}/Assets/PortGlide.icns" "${CONTENTS}/Resources/PortGlide.icns"
 
 cat > "${CONTENTS}/Info.plist" <<'PLIST'

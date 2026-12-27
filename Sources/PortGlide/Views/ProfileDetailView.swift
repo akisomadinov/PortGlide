@@ -141,7 +141,8 @@ struct ProfileDetailView: View {
     private var proxyRow: some View {
         ServiceListRow(
             title: "SOCKS5 Proxy",
-            subtitle: "127.0.0.1:\(profile.proxyPort)",
+            subtitle: profile.proxySSHAlias.map { "127.0.0.1:\(profile.proxyPort) · \($0)" }
+                ?? "127.0.0.1:\(profile.proxyPort)",
             systemImage: "network",
             state: connectionState.proxy,
             primaryTitle: connectionState.proxy.isActive ? "Выключить" : "Включить",
@@ -249,12 +250,15 @@ struct ProfileDetailView: View {
                     if index > 0 { Divider() }
                     let appState = controller.state(for: application, profile: profile)
                     let canRelaunch = controller.canRelaunch(application, profile: profile)
+                    let relaunchTitle = application.id == "discord" ? "Подключить с прокси" : "Перезапустить с прокси"
                     ServiceListRow(
                         title: application.displayName,
-                        subtitle: "Запуск через \(profile.name) · 127.0.0.1:\(profile.proxyPort)",
+                        subtitle: application.id == "discord"
+                            ? "Чат и голос · \(profile.name)"
+                            : "Запуск через \(profile.name) · 127.0.0.1:\(profile.proxyPort)",
                         systemImage: application.systemImage,
                         state: appState,
-                        primaryTitle: canRelaunch ? "Перезапустить с прокси" : (appState.isActive ? "Уже запущено" : "Запустить"),
+                        primaryTitle: canRelaunch ? relaunchTitle : (appState.isActive ? "Уже запущено" : "Запустить"),
                         primaryAction: {
                             Task {
                                 if canRelaunch { await controller.relaunch(application, through: profile) }

@@ -69,18 +69,32 @@ private final class TestSocket {
     }
 }
 
-private func exercise(_ mode: ProxyMode, request: [UInt8] = [], check: (TestSocket, TestSocket) throws -> Void) async throws {
+private func exercise(
+    _ mode: ProxyMode,
+    request: [UInt8] = [],
+    check: @escaping (TestSocket, TestSocket) throws -> Void
+) async throws {
     let socks = try TestSocket()
     let socksPort = try socks.listen()
     let port = try TestSocket().listen()
     let bridge = LocalProxyBridge(mode: mode)
     try await bridge.start(listenPort: port, socksPort: socksPort)
     defer { bridge.stop() }
-    let client = try TestSocket()
-    try client.connect(port: port)
-    if !request.isEmpty { try client.write(request) }
-    let server = try TestSocket(accept(socks.fd, nil, nil))
-    try check(client, server)
+    // Blocking socket reads must not occupy the executor needed for verifyTunnel.
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let client = try TestSocket()
+                try client.connect(port: port)
+                if !request.isEmpty { try client.write(request) }
+                let server = try TestSocket(accept(socks.fd, nil, nil))
+                try check(client, server)
+                continuation.resume()
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
 }
 
 @Test(arguments: WhatsAppChannel.allCases)

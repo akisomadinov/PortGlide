@@ -27,6 +27,22 @@ import Testing
     """
     let profile = try JSONDecoder().decode(ServerProfile.self, from: Data(json.utf8))
     #expect(profile.systemProxyPort == 11089)
+    #expect(profile.personalProxySSHAlias == profile.sshAlias)
+}
+
+@Test func separateProxyAliasDoesNotChangeWorkAccess() throws {
+    var profile = ServerProfile.example
+    profile.proxySSHAlias = " personal-proxy "
+    let validated = try profile.validated()
+    let restored = try JSONDecoder().decode(ServerProfile.self, from: JSONEncoder().encode(validated))
+    #expect(restored.personalProxySSHAlias == "personal-proxy")
+    #expect(SSHCommands.proxy(for: restored).last == "personal-proxy")
+    #expect(SSHCommands.rdp(for: restored).last == "my-vps")
+    #expect(SSHCommands.checkAccess(for: restored).contains("my-vps"))
+    profile.proxySSHAlias = " "
+    #expect(try profile.validated().personalProxySSHAlias == "my-vps")
+    profile.proxySSHAlias = "invalid; command"
+    #expect(throws: ProfileValidationError.invalidSSHAlias) { try profile.validated() }
 }
 
 @Test func rejectsDuplicateSystemProxyPort() {
@@ -112,6 +128,33 @@ import Testing
     #expect(codex.launchArguments(for: .example) == ["--proxy-server=http://127.0.0.1:11089", "--disable-quic"])
     #expect(ManagedApplication.supported.map(\.id).contains("codex"))
     #expect(codex.bundleIdentifier == "com.openai.codex")
+}
+
+@Test func discordUsesTheSelectedProfilesBridgeOnce() throws {
+    let entries = ManagedApplication.supported.filter { $0.id == "discord" }
+    #expect(entries.count == 1)
+    let discord = try #require(entries.first)
+    #expect(discord.bundleIdentifier == "com.hnc.Discord")
+    #expect(discord.supportsProxyRelaunch)
+    var profile = ServerProfile.example
+    profile.proxyPort = 12345
+    profile.systemProxyPort = 22345
+    let env = discord.proxyEnvironment(for: profile, base: [:])
+    #expect(env["ALL_PROXY"] == "socks5h://127.0.0.1:12345")
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        #expect(env[key] == "http://127.0.0.1:22345")
+    }
+    #expect(discord.launchArguments(for: profile) == ["--proxy-server=http://127.0.0.1:22345", "--disable-quic"])
+}
+
+@Test func discordRelaunchRecognizesTheVersionedClientButNotItsHelpers() throws {
+    let discord = try #require(ManagedApplication.supported.first { $0.id == "discord" })
+    let client = URL.applicationSupportDirectory.appending(path: "discord/app-0.0.429/Discord.app")
+    let helper = client.appending(path: "Contents/Frameworks/Discord Helper.app")
+    #expect(discord.matchesRelaunchTarget(bundleID: "com.hnc.Discord", bundleURL: client))
+    #expect(!discord.matchesRelaunchTarget(bundleID: "com.hnc.Discord.helper", bundleURL: client))
+    #expect(!discord.matchesRelaunchTarget(bundleID: "com.hnc.Discord", bundleURL: helper))
+    #expect(!discord.matchesRelaunchTarget(bundleID: "com.hnc.Discord", bundleURL: URL(filePath: "/tmp/Discord.app")))
 }
 
 @Test func riderUsesJetBrainsProxyConfiguration() {

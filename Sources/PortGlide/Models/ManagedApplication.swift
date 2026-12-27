@@ -2,6 +2,7 @@ import Foundation
 
 enum ProxyLaunchMode: Hashable {
     case chromium
+    case chromiumHTTP
     case jetBrains
 }
 
@@ -58,7 +59,18 @@ struct ManagedApplication: Identifiable, Hashable {
         [bundleIdentifier] + fallbackBundleIdentifiers
     }
 
-    var supportsProxyRelaunch: Bool { id == "codex" || id == "opera" }
+    var supportsProxyRelaunch: Bool { proxyLaunchMode == .chromiumHTTP || id == "opera" }
+
+    func matchesRelaunchTarget(bundleID: String?, bundleURL: URL?) -> Bool {
+        guard let bundleURL, let bundleID, allBundleIdentifiers.contains(bundleID) else { return false }
+        if bundleURL.path == resolvedApplicationBundlePath { return true }
+
+        // Discord's launcher hands off to its versioned bundle in Application Support.
+        guard id == "discord", bundleURL.lastPathComponent == "Discord.app" else { return false }
+        let version = bundleURL.deletingLastPathComponent()
+        let root = URL.applicationSupportDirectory.appending(path: "discord")
+        return version.lastPathComponent.hasPrefix("app-") && version.deletingLastPathComponent().path == root.path
+    }
 
     var displayName: String {
         guard id == "codex", let path = resolvedApplicationBundlePath,
@@ -95,7 +107,8 @@ struct ManagedApplication: Identifiable, Hashable {
             bundleIdentifier: "com.openai.codex",
             fallbackBundleIdentifiers: ["com.openai.chat"],
             processNames: ["Codex", "ChatGPT"],
-            systemImage: "chevron.left.forwardslash.chevron.right"
+            systemImage: "chevron.left.forwardslash.chevron.right",
+            proxyLaunchMode: .chromiumHTTP
         ),
         ManagedApplication(
             id: "opera",
@@ -103,6 +116,14 @@ struct ManagedApplication: Identifiable, Hashable {
             binaryPath: "/Applications/Opera.app/Contents/MacOS/Opera",
             bundleIdentifier: "com.operasoftware.Opera",
             systemImage: "globe"
+        ),
+        ManagedApplication(
+            id: "discord",
+            name: "Discord",
+            binaryPath: "/Applications/Discord.app/Contents/MacOS/Discord",
+            bundleIdentifier: "com.hnc.Discord",
+            systemImage: "bubble.left.and.bubble.right",
+            proxyLaunchMode: .chromiumHTTP
         ),
         ManagedApplication(
             id: "claude",
@@ -141,7 +162,7 @@ struct ManagedApplication: Identifiable, Hashable {
     ) -> [String: String] {
         var environment = base
         let proxyURL = proxyURLOverride ?? "socks5h://127.0.0.1:\(profile.proxyPort)"
-        let webProxy = id == "codex" ? (proxyURLOverride ?? "http://127.0.0.1:\(profile.systemProxyPort)") : proxyURL
+        let webProxy = proxyLaunchMode == .chromiumHTTP ? (proxyURLOverride ?? "http://127.0.0.1:\(profile.systemProxyPort)") : proxyURL
         environment["ALL_PROXY"] = proxyURL
         environment["HTTPS_PROXY"] = webProxy
         environment["HTTP_PROXY"] = webProxy
@@ -170,11 +191,10 @@ struct ManagedApplication: Identifiable, Hashable {
 
     func launchArguments(for profile: ServerProfile, proxyURLOverride: String? = nil) -> [String] {
         switch proxyLaunchMode {
+        case .chromiumHTTP:
+            let endpoint = proxyURLOverride ?? "http://127.0.0.1:\(profile.systemProxyPort)"
+            return ["--proxy-server=\(endpoint)", "--disable-quic"]
         case .chromium:
-            if id == "codex" {
-                let endpoint = proxyURLOverride ?? "http://127.0.0.1:\(profile.systemProxyPort)"
-                return ["--proxy-server=\(endpoint)", "--disable-quic"]
-            }
             let endpoint = proxyURLOverride ?? "socks5://127.0.0.1:\(profile.proxyPort)"
             return ["--proxy-server=\(endpoint)"]
         case .jetBrains:

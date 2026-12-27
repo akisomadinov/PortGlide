@@ -31,6 +31,18 @@ PortGlide keeps loopback and local names in the macOS proxy exceptions. The sele
 
 Keep PortGlide open while the system proxy is active. Normal application termination is blocked until the setting is disabled; after a forced termination, reopen PortGlide to resume the bridge and then disable it normally.
 
+## Discord
+
+Choose **Приложения через SOCKS5 → Discord → Запустить**. Keep PortGlide open. This starts SOCKS5 if needed and launches Discord with the local HTTP bridge for HTTPS and WebSockets. The system proxy can stay off. Confirm the macOS prompt for the temporary voice route. When the status reads **Голос готов**, join or rejoin the channel. **Чат и голос через прокси** means the relay has received UDP replies.
+
+If Discord is already open, **Подключить с прокси** reuses a client with the correct proxy or requests a normal quit and waits for it to exit before reopening. If Discord declines, quit it with **⌘Q** and launch it from PortGlide. Launching from Finder or the Dock after quitting Discord does not apply the proxy settings.
+
+Voice and Go Live use the same switch. The relay requires Python 3 on both the Mac and the user's SSH server. It runs in a separate SSH session as the profile user, without a public listener, firewall changes or server installation. Only the local route helper requests administrator privileges. It uses macOS packet metadata and a running process signature check to detect Discord IPv4 discovery requests. UDP **destination** ports 19294–19344 and 50000–65535 are eligible. No range is opened for inbound traffic. It does not record packets. The first discovery request can leave directly. This is not a full VPN or an IP privacy guarantee.
+
+Up to eight simultaneous flows can use separate UDP ports, even on one server. Each relay socket is connected to its specific public IP and port. The relay checks the discovery response and stream identifier before passing media. Unanswered requests are retried for up to seven seconds on the Mac. The corresponding unconfirmed server socket times out after eight seconds. Activity on one stream does not confirm another. A successful voice status alone does not confirm video delivery.
+
+The temporary host route targets the detected media server. Only matching UDP flows go to the relay. If unrelated traffic uses that address, the helper releases the route and a packet may be lost. Routes expire after 40 seconds without outbound media traffic. Closing Discord, quitting PortGlide or stopping SOCKS5 stops the relay. If permission is denied or the relay fails, chat remains proxied and media may use the ordinary network. Reconnect from the same Discord row to retry.
+
 ## WhatsApp Desktop
 
 Choose a profile in PortGlide and click **Включить** next to **WhatsApp** under **Подключения**. This starts SOCKS5 if necessary. Only one profile can own the two local ports at a time.

@@ -6,6 +6,7 @@ struct ServerProfile: Codable, Identifiable, Hashable {
     var name: String
     var flag: String
     var sshAlias: String
+    var proxySSHAlias: String?
     var proxyPort: Int
     var systemProxyPort: Int
     var rdpLocalPort: Int
@@ -16,6 +17,8 @@ struct ServerProfile: Codable, Identifiable, Hashable {
     var deviceVPN: DeviceVPNSettings?
     var remoteVPNIdentityPath: String?
 
+    var personalProxySSHAlias: String { proxySSHAlias ?? sshAlias }
+
     var usesPrivateServerVPN: Bool { remoteVPNService == "portglide-work-vpn.service" }
 
     init(
@@ -23,6 +26,7 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         name: String,
         flag: String,
         sshAlias: String,
+        proxySSHAlias: String? = nil,
         proxyPort: Int,
         systemProxyPort: Int? = nil,
         rdpLocalPort: Int,
@@ -35,6 +39,7 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         self.name = name
         self.flag = flag
         self.sshAlias = sshAlias
+        self.proxySSHAlias = proxySSHAlias
         self.proxyPort = proxyPort
         self.systemProxyPort = systemProxyPort ?? Self.defaultSystemProxyPort(for: proxyPort)
         self.rdpLocalPort = rdpLocalPort
@@ -59,6 +64,7 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         case name
         case flag
         case sshAlias
+        case proxySSHAlias
         case proxyPort
         case systemProxyPort
         case rdpLocalPort
@@ -76,6 +82,7 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         name = try container.decode(String.self, forKey: .name)
         flag = try container.decode(String.self, forKey: .flag)
         sshAlias = try container.decode(String.self, forKey: .sshAlias)
+        proxySSHAlias = try container.decodeIfPresent(String.self, forKey: .proxySSHAlias)
         proxyPort = try container.decode(Int.self, forKey: .proxyPort)
         systemProxyPort = try container.decodeIfPresent(Int.self, forKey: .systemProxyPort)
             ?? Self.defaultSystemProxyPort(for: proxyPort)
@@ -92,6 +99,11 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { throw ProfileValidationError.emptyName }
         guard Self.matches(sshAlias, pattern: #"^[A-Za-z0-9][A-Za-z0-9._-]*$"#) else {
+            throw ProfileValidationError.invalidSSHAlias
+        }
+        let proxyAlias = proxySSHAlias?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let proxyAlias, !proxyAlias.isEmpty,
+           !Self.matches(proxyAlias, pattern: #"^[A-Za-z0-9][A-Za-z0-9._-]*$"#) {
             throw ProfileValidationError.invalidSSHAlias
         }
         if usesPrivateServerVPN && (deviceVPN != nil || remoteVPNIdentityPath?.hasPrefix("/") != true) {
@@ -130,6 +142,7 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         var copy = self
         copy.name = trimmedName
         copy.sshAlias = sshAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.proxySSHAlias = proxyAlias.flatMap { $0.isEmpty ? nil : $0 }
         copy.rdpTargetHost = rdpTargetHost.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.remoteVPNService = remoteVPNService.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.vpnConfigPath = vpnConfigPath.trimmingCharacters(in: .whitespacesAndNewlines)

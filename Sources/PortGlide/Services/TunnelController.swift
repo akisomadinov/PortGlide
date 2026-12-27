@@ -62,6 +62,7 @@ final class TunnelController: ObservableObject {
 
     @Published private(set) var whatsAppOwner: UUID?
     private let whatsAppProxy = WhatsAppProxy()
+    private let discordVoice = DiscordVoice()
     private var whatsAppTunnelPID: Int32?
     private let whatsAppPreference = "whatsApp.enabledProfileID"
     private let runner = CommandRunner()
@@ -70,7 +71,8 @@ final class TunnelController: ObservableObject {
     private let systemProxyManager = SystemProxyManager()
     private let deviceSOCKS = DeviceSOCKS()
     private var launchedProcesses: [String: Process] = [:]
-    private var launchedApplicationProfiles: [String: ServerProfile.ID] = [:]
+    private var pendingApplicationIDs = Set<String>()
+    private var launchedApplications: [String: (profileID: ServerProfile.ID, instance: NSRunningApplication?)] = [:]
 
     init() {
         deviceConnection.interfaceChanged = { [weak self] id, interface in
@@ -207,6 +209,7 @@ final class TunnelController: ObservableObject {
     func stopProxy(_ rawProfile: ServerProfile) async {
         guard !state(for: rawProfile).whatsApp.isWorking else { return }
         if whatsAppOwner == rawProfile.id { stopWhatsApp(rawProfile) }
+        if discordVoice.owner == rawProfile.id { discordVoice.stop() }
         if systemProxyManager.hasSession(for: rawProfile) {
             await stopSystemProxy(rawProfile)
             guard !systemProxyManager.hasSession(for: rawProfile) else { return }
@@ -522,6 +525,12 @@ final class TunnelController: ObservableObject {
     }
 
     func launch(_ application: ManagedApplication, through rawProfile: ServerProfile) async {
+        guard pendingApplicationIDs.insert(application.id).inserted else { return }
+        defer { pendingApplicationIDs.remove(application.id) }
+        await openApplication(application, through: rawProfile)
+    }
+
+    private func openApplication(_ application: ManagedApplication, through rawProfile: ServerProfile) async {
         let key = applicationKey(application, rawProfile)
         applicationStates[key] = .working("Запуск через proxy…")
         do {
@@ -539,17 +548,22 @@ final class TunnelController: ObservableObject {
             guard ownsProxy(pid, tunnelArguments, profile) else {
                 throw UserFacingError("Порт \(profile.proxyPort) занят не туннелем выбранной страны.")
             }
-            if isApplicationRunning(application) {
-                throw UserFacingError("Закройте \(application.displayName) и повторите запуск.")
+            if application.supportsProxyRelaunch {
+                try await systemProxyManager.startLocalBridge(for: profile)
+            }
+            guard !isApplicationRunning(application) else {
+                refreshRunningApplication(application, profile: profile)
+                return
             }
             if application.supportsProxyRelaunch, let bundle = application.resolvedApplicationBundlePath {
-                try await systemProxyManager.startLocalBridge(for: profile)
                 let config = NSWorkspace.OpenConfiguration()
+                config.createsNewApplicationInstance = false
                 config.environment = application.proxyEnvironment(for: profile, base: [:])
                 config.arguments = application.launchArguments(for: profile)
-                _ = try await NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: bundle), configuration: config)
-                launchedApplicationProfiles[application.id] = profile.id
-                applicationStates[key] = .active("Запущено через \(profile.name)")
+                let instance = try await NSWorkspace.shared.openApplication(
+                    at: URL(fileURLWithPath: bundle), configuration: config
+                )
+                didOpen(application, instance: instance, profile: profile)
                 return
             }
             let process = try runner.launch(
@@ -558,21 +572,68 @@ final class TunnelController: ObservableObject {
                 environment: application.proxyEnvironment(for: profile)
             )
             launchedProcesses["app:\(application.id)"] = process
-            launchedApplicationProfiles[application.id] = profile.id
+            launchedApplications[application.id] = (profile.id, nil)
             applicationStates[key] = .active("Запущено через \(profile.name)")
         } catch {
             applicationStates[key] = .failed(error.localizedDescription)
         }
     }
 
+    private func didOpen(_ application: ManagedApplication, instance: NSRunningApplication, profile: ServerProfile) {
+        launchedApplications[application.id] = (profile.id, instance)
+        let key = applicationKey(application, profile)
+        if application.id == "discord" {
+            discordVoice.onChange = { [weak self] in
+                guard let self else { return }
+                self.applicationStates[key] = self.discordVoice.status
+            }
+            discordVoice.start(for: profile, instance: instance)
+        } else {
+            applicationStates[key] = .active("Запущено через \(profile.name)")
+        }
+    }
+
+    // The launcher can report PID -1 on macOS. Match the single main client,
+    // never an Electron helper, before attaching voice to a running proxy session.
+    private func alreadyProxiedDiscord(_ application: ManagedApplication, profile: ServerProfile) async -> Bool {
+        guard application.id == "discord",
+              let result = try? await runner.run("/usr/bin/pgrep", arguments: ["-x", "Discord"]),
+              let pid = Int32(result.output.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else {
+            return false
+        }
+        let args = try? await runner.run("/bin/ps", arguments: ["-ww", "-p", String(pid), "-o", "args="])
+        guard let command = args?.output, let flag = application.launchArguments(for: profile).first else { return false }
+        return command.contains("/Discord.app/Contents/MacOS/Discord ")
+            && command.split(whereSeparator: \.isWhitespace).contains(Substring(flag))
+    }
+
+    private func launchedThroughProfile(_ application: ManagedApplication, _ profile: ServerProfile) -> Bool {
+        guard let launch = launchedApplications[application.id], launch.profileID == profile.id else { return false }
+        // A quit and a Dock launch can both happen between status refreshes.
+        return launch.instance?.isTerminated != true
+    }
+
     func canRelaunch(_ application: ManagedApplication, profile: ServerProfile) -> Bool {
-        application.supportsProxyRelaunch && isApplicationRunning(application) && launchedApplicationProfiles[application.id] != profile.id
+        guard application.supportsProxyRelaunch, !pendingApplicationIDs.contains(application.id),
+              isApplicationRunning(application) else { return false }
+        if !launchedThroughProfile(application, profile) { return true }
+        guard application.id == "discord" else { return false }
+        if case .warning = discordVoice.status { return true }
+        return discordVoice.owner != profile.id
     }
 
     func relaunch(_ application: ManagedApplication, through profile: ServerProfile) async {
-        guard canRelaunch(application, profile: profile), let path = application.resolvedApplicationBundlePath,
-              let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL?.path == path }) else { return }
+        guard canRelaunch(application, profile: profile) else { return }
         let key = applicationKey(application, profile)
+        guard let running = NSWorkspace.shared.runningApplications.first(where: {
+            application.matchesRelaunchTarget(bundleID: $0.bundleIdentifier, bundleURL: $0.bundleURL)
+        }) else {
+            applicationStates[key] = .warning("Закройте \(application.displayName) и повторите запуск.")
+            return
+        }
+        pendingApplicationIDs.insert(application.id)
+        defer { pendingApplicationIDs.remove(application.id) }
+        applicationStates[key] = .working("Проверка прокси…")
         if await listenerPID(on: profile.proxyPort) == nil { await startProxy(profile) }
         guard let pid = await listenerPID(on: profile.proxyPort),
               ownsProxy(pid, await processArguments(pid: pid), profile) else {
@@ -581,13 +642,20 @@ final class TunnelController: ObservableObject {
         }
         do { try await systemProxyManager.startLocalBridge(for: profile) }
         catch { applicationStates[key] = .failed("Локальный HTTP-прокси недоступен."); return }
+        if application.id == "discord" {
+            let proxied = await alreadyProxiedDiscord(application, profile: profile)
+            if !running.isTerminated && (proxied || launchedThroughProfile(application, profile)) {
+                didOpen(application, instance: running, profile: profile)
+                return
+            }
+        }
         applicationStates[key] = .working("Ожидание выхода из приложения…")
         guard running.terminate() else {
             applicationStates[key] = .failed("Приложение отклонило запрос на выход.")
             return
         }
         for _ in 0..<120 {
-            if running.isTerminated { await launch(application, through: profile); return }
+            if running.isTerminated { await openApplication(application, through: profile); return }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
         applicationStates[key] = .warning("Завершите приложение после сохранения работы.")
@@ -733,11 +801,12 @@ final class TunnelController: ObservableObject {
 
     func refreshApplicationStates(_ rawProfile: ServerProfile) {
         guard let profile = try? rawProfile.validated() else { return }
-        for application in ManagedApplication.installed {
+        for application in ManagedApplication.installed where !pendingApplicationIDs.contains(application.id) {
             let key = applicationKey(application, profile)
             guard isApplicationRunning(application) else {
                 launchedProcesses.removeValue(forKey: "app:\(application.id)")
-                launchedApplicationProfiles.removeValue(forKey: application.id)
+                launchedApplications.removeValue(forKey: application.id)
+                if application.id == "discord" { discordVoice.stop() }
                 applicationStates[key] = ManagedApplicationStateResolver.resolve(
                     isRunning: false,
                     launchedThroughProfile: false,
@@ -747,13 +816,22 @@ final class TunnelController: ObservableObject {
                 continue
             }
 
-            applicationStates[key] = ManagedApplicationStateResolver.resolve(
-                isRunning: true,
-                launchedThroughProfile: launchedApplicationProfiles[application.id] == profile.id,
-                proxyIsActive: state(for: profile).proxy.isActive,
-                profileName: profile.name
-            )
+            refreshRunningApplication(application, profile: profile)
         }
+    }
+
+    private func refreshRunningApplication(_ application: ManagedApplication, profile: ServerProfile) {
+        if application.id == "discord", launchedThroughProfile(application, profile), state(for: profile).proxy.isActive {
+            applicationStates[applicationKey(application, profile)] = discordVoice.owner == profile.id
+                ? discordVoice.status : .warning("Чат через прокси · Голос не подключён")
+            return
+        }
+        applicationStates[applicationKey(application, profile)] = ManagedApplicationStateResolver.resolve(
+            isRunning: true,
+            launchedThroughProfile: launchedThroughProfile(application, profile),
+            proxyIsActive: state(for: profile).proxy.isActive,
+            profileName: profile.name
+        )
     }
 
     private func applicationKey(_ application: ManagedApplication, _ profile: ServerProfile) -> String {
@@ -767,7 +845,8 @@ final class TunnelController: ObservableObject {
         let words = arguments.split(whereSeparator: \.isWhitespace).map(String.init)
         guard let executable = words.first, URL(fileURLWithPath: executable).lastPathComponent == "ssh",
               let markerIndex = words.firstIndex(of: marker), markerIndex + 1 < words.count else { return false }
-        return words[markerIndex + 1] == endpoint && words.last == profile.sshAlias
+        let alias = marker == "-D" ? profile.personalProxySSHAlias : profile.sshAlias
+        return words[markerIndex + 1] == endpoint && words.last == alias
     }
 
     private func update(

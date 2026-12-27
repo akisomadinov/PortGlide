@@ -17,7 +17,7 @@ enum SSHCommands {
             "-o", "TCPKeepAlive=yes",
             "-o", "ExitOnForwardFailure=yes",
             "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-a", "-x", "--",
-            profile.sshAlias
+            profile.personalProxySSHAlias
         ]
     }
 

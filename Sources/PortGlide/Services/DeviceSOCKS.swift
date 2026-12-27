@@ -22,7 +22,7 @@ final class DeviceSOCKS {
         let workHosts = settings.workHosts ?? []
         let destinations = Set(workHosts + [profile.rdpTargetHost]).sorted()
         let aliases = (settings.workAliases ?? [:]).map { "\($0.key)=\($0.value)" }.sorted()
-        var arguments = ["-B", helper.path, profile.sshAlias, String(profile.proxyPort), settings.profileID]
+        var arguments = ["-B", helper.path, profile.personalProxySSHAlias, String(profile.proxyPort), settings.profileID]
         arguments.append(contentsOf: destinations)
         arguments.append(contentsOf: aliases)
         child.arguments = arguments

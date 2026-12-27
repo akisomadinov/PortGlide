@@ -36,8 +36,9 @@ import Testing
     let validated = try profile.validated()
     let restored = try JSONDecoder().decode(ServerProfile.self, from: JSONEncoder().encode(validated))
     #expect(restored.personalProxySSHAlias == "personal-proxy")
-    #expect(SSHCommands.proxy(for: restored).last == "personal-proxy")
-    #expect(SSHCommands.rdp(for: restored).last == "my-vps")
+    #expect(DeviceSOCKS.configuration(for: restored, kind: .proxy).alias == "personal-proxy")
+    #expect(DeviceSOCKS.configuration(for: restored, kind: .proxy).workAlias == "my-vps")
+    #expect(DeviceSOCKS.configuration(for: restored, kind: .rdp).alias == "my-vps")
     #expect(SSHCommands.checkAccess(for: restored).contains("my-vps"))
     profile.proxySSHAlias = " "
     #expect(try profile.validated().personalProxySSHAlias == "my-vps")
@@ -82,16 +83,19 @@ import Testing
     }
 }
 
-@Test func proxyArgumentsAreSeparateAndUseProfileAlias() {
-    let arguments = SSHCommands.proxy(for: .example)
-    #expect(Array(arguments.prefix(3)) == ["-N", "-D", "127.0.0.1:1089"])
-    #expect(arguments.last == "my-vps")
+@Test func proxyConfigurationUsesProfileAliasAndPort() {
+    let configuration = DeviceSOCKS.configuration(for: .example, kind: .proxy)
+    #expect(configuration.alias == "my-vps")
+    #expect(configuration.port == 1089)
+    #expect(configuration.workAlias == nil)
 }
 
-@Test func rdpArgumentsUseExplicitForward() {
-    let arguments = SSHCommands.rdp(for: .example)
-    #expect(arguments.contains("127.0.0.1:13389:192.0.2.10:3389"))
-    #expect(arguments.last == "my-vps")
+@Test func rdpConfigurationUsesExplicitTarget() {
+    let configuration = DeviceSOCKS.configuration(for: .example, kind: .rdp)
+    #expect(configuration.port == 13389)
+    #expect(configuration.desktop?.host == "192.0.2.10")
+    #expect(configuration.desktop?.port == 3389)
+    #expect(configuration.alias == "my-vps")
 }
 
 @Test func rdpFileUsesLocalTunnelWithoutRemoteDesktopGateway() {

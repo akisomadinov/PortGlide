@@ -5,7 +5,7 @@ import runpy
 import sys
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import Mock, AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from portglide_desktop import NativeSession
@@ -15,7 +15,7 @@ class WorkProxyTests(unittest.IsolatedAsyncioTestCase):
     async def test_browser_hostname_uses_vpn_without_public_fallback(self):
         helper = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "portglide-proxy"))
         targets = helper["work_destinations"](["192.0.2.10", "jira.example=192.0.2.10"])
-        proxy = helper["Proxy"]("123", targets, 0)
+        proxy = helper["Proxy"]("123", targets, Mock(), authority=Mock())
         name = b"JIRA.Example."
         async with await asyncio.start_server(proxy.connection, "127.0.0.1", 0) as listener:
             port = listener.sockets[0].getsockname()[1]

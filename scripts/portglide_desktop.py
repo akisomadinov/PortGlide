@@ -10,6 +10,7 @@ import socketserver
 import subprocess
 import threading
 import time
+from portglide_peer import PeerAuthority
 
 
 def has_host_route(host, interface):
@@ -104,8 +105,10 @@ class DesktopHandler(socketserver.BaseRequestHandler):
     def handle(self):
         host, port = self.server.target
         try:
+            if not self.server.authority.authorize(self.request.getpeername(), self.request.getsockname()):
+                return
             interface = self.server.session.current_interface()
-            if not interface:
+            if not interface or not self.server.enabled:
                 return
             index = socket.if_nametoindex(interface)
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream:
@@ -113,6 +116,8 @@ class DesktopHandler(socketserver.BaseRequestHandler):
                 upstream.setsockopt(socket.IPPROTO_IP, 25, index)
                 upstream.settimeout(8)
                 upstream.connect((host, port))
+                if not self.server.enabled or self.server.session.current_interface() != interface:
+                    return
                 upstream.settimeout(30)
                 self.request.settimeout(30)
                 peers = {self.request: upstream, upstream: self.request}
@@ -141,10 +146,15 @@ class DesktopListener(socketserver.ThreadingTCPServer):
         self.enabled = True
         self.target = (str(ipaddress.IPv4Address(target)), target_port)
         self.slots = threading.BoundedSemaphore(8)
+        self.authority = PeerAuthority()
+        self.active_requests = set()
+        self.active_lock = threading.Lock()
         super().__init__(("127.0.0.1", port), DesktopHandler)
 
     def process_request(self, request, client_address):
-        if self.slots.acquire(blocking=False):
+        if self.enabled and self.slots.acquire(blocking=False):
+            with self.active_lock:
+                self.active_requests.add(request)
             super().process_request(request, client_address)
         else:
             self.shutdown_request(request)
@@ -153,6 +163,8 @@ class DesktopListener(socketserver.ThreadingTCPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
+            with self.active_lock:
+                self.active_requests.discard(request)
             self.slots.release()
 
     def start(self):
@@ -186,6 +198,13 @@ class DesktopControl:
     def close(self):
         if self.listener:
             self.listener.enabled = False
+            self.listener.authority.cancel()
+            with self.listener.active_lock:
+                for request in self.listener.active_requests:
+                    try:
+                        request.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
             self.listener.shutdown()
             self.listener.server_close()
             self.listener = None

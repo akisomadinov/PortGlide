@@ -59,7 +59,7 @@ rm -rf "${APP_DIR}"
 mkdir -p "${MACOS_DIR}"
 cp "${SWIFT_BUILD_DIR}/release/PortGlide" "${EXECUTABLE_PATH}"
 mkdir -p "${CONTENTS}/Resources"
-cp "${ROOT_DIR}/scripts/portglide-proxy" "${ROOT_DIR}/scripts/portglide-vpn-relay" "${ROOT_DIR}/scripts/portglide_desktop.py" "${CONTENTS}/Resources/"
+cp "${ROOT_DIR}/scripts/portglide-proxy" "${ROOT_DIR}/scripts/portglide-vpn-relay" "${ROOT_DIR}/scripts/portglide_desktop.py" "${ROOT_DIR}/scripts/portglide_peer.py" "${CONTENTS}/Resources/"
 cp "${ROOT_DIR}/scripts/discord_voice.py" "${ROOT_DIR}/scripts/discord_route.py" "${ROOT_DIR}/scripts/discord_relay.py" "${CONTENTS}/Resources/"
 cp "${ROOT_DIR}/Assets/PortGlide.icns" "${CONTENTS}/Resources/PortGlide.icns"
 
@@ -94,7 +94,7 @@ PLIST
 
 chmod +x "${EXECUTABLE_PATH}"
 /usr/bin/xattr -cr "${APP_DIR}"
-/usr/bin/codesign --force --options runtime --sign - "${APP_DIR}"
+/usr/bin/codesign --force --options runtime --sign "${PORTGLIDE_SIGN_IDENTITY:--}" "${APP_DIR}"
 /usr/bin/codesign --verify --deep --strict "${APP_DIR}"
 if [ "${PORTGLIDE_SKIP_OPEN:-0}" != 1 ]; then
     open "${APP_DIR}"

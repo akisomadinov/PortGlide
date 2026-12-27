@@ -16,6 +16,12 @@ Host my-vps
 
 PortGlide references `my-vps`; it does not duplicate the hostname, user, or key path.
 
+On the first connection from an unfamiliar local process, PortGlide asks whether that process may use its proxy or desktop tunnel. Approve only the application you intentionally launched. Approval lasts for the lifetime of that process, and clients under other macOS accounts are rejected. PortGlide keeps the existing SOCKS5, HTTP, WhatsApp and RDP ports. Each forwarded TCP stream uses an independent authenticated SSH connection, with limited concurrent handshakes. This can add connection latency relative to older releases.
+
+For a separate personal SSH alias on a server VPN profile, enter all work DNS names in **Рабочие хосты через запятую** (the `serverWorkHosts` profile field). The RDP target, private IPs and local names also use the main work alias. Public names not on the work list use the personal alias, so explicitly list any work name resolvable in public DNS. The Mac-local VPN continues to use `deviceVPN.workHosts` and `workAliases`.
+
+Before upgrading from an older release, disable the old proxy/RDP and system proxy in that release and close it. The new version accepts only its own verified listeners. Existing profile IDs, ports and paths are retained.
+
 ## System HTTP/HTTPS proxy
 
 Each profile has two independent local proxy ports:
@@ -33,7 +39,7 @@ Keep PortGlide open while the system proxy is active. Normal application termina
 
 ## Discord
 
-Choose **Приложения через SOCKS5 → Discord → Запустить**. Keep PortGlide open. This starts SOCKS5 if needed and launches Discord with the local HTTP bridge for HTTPS and WebSockets. The system proxy can stay off. Confirm the macOS prompt for the temporary voice route. When the status reads **Голос готов**, join or rejoin the channel. **Чат и голос через прокси** means the relay has received UDP replies.
+Choose **Приложения через SOCKS5 → Discord → Запустить**. Keep PortGlide open. This starts SOCKS5 if needed and launches Discord with the local HTTP bridge for HTTPS and WebSockets. The system proxy can stay off. Confirm the macOS prompt for the temporary voice route. When the status reads **Голос готов**, join or rejoin the channel. **Чат через прокси · Медиа активно** means the relay has received UDP replies.
 
 If Discord is already open, **Подключить с прокси** reuses a client with the correct proxy or requests a normal quit and waits for it to exit before reopening. If Discord declines, quit it with **⌘Q** and launch it from PortGlide. Launching from Finder or the Dock after quitting Discord does not apply the proxy settings.
 
@@ -41,7 +47,7 @@ Voice and Go Live use the same switch. The relay requires Python 3 on both the M
 
 Up to eight simultaneous flows can use separate UDP ports, even on one server. Each relay socket is connected to its specific public IP and port. The relay checks the discovery response and stream identifier before passing media. Unanswered requests are retried for up to seven seconds on the Mac. The corresponding unconfirmed server socket times out after eight seconds. Activity on one stream does not confirm another. A successful voice status alone does not confirm video delivery.
 
-The temporary host route targets the detected media server. Only matching UDP flows go to the relay. If unrelated traffic uses that address, the helper releases the route and a packet may be lost. Routes expire after 40 seconds without outbound media traffic. Closing Discord, quitting PortGlide or stopping SOCKS5 stops the relay. If permission is denied or the relay fails, chat remains proxied and media may use the ordinary network. Reconnect from the same Discord row to retry.
+The temporary host route targets the detected media server. Only matching UDP flows go to the relay. If unrelated traffic uses that address, the helper releases the route and a packet may be lost. Routes expire after 40 seconds without outbound media traffic. Closing Discord, quitting PortGlide or stopping SOCKS5 stops the relay. If permission is denied or the relay fails, the status explicitly indicates that media may use the ordinary network. Chat remains proxied while its HTTP bridge is available. Reconnect from the same Discord row to retry.
 
 ## WhatsApp Desktop
 

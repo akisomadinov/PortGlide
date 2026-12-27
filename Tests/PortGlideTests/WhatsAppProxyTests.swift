@@ -16,7 +16,7 @@ import Testing
 }
 
 // Use only ephemeral loopback sockets. No connection to a real profile or to WhatsApp.
-private final class TestSocket {
+private final class TestSocket: @unchecked Sendable {
     let fd: Int32
     init(_ fd: Int32 = socket(AF_INET, SOCK_STREAM, 0)) throws {
         guard fd >= 0 else { throw POSIXError(.EIO) }
@@ -72,12 +72,13 @@ private final class TestSocket {
 private func exercise(
     _ mode: ProxyMode,
     request: [UInt8] = [],
+    verifyUpstream: @escaping ProxyUpstreamVerifier = { _ in true },
     check: @escaping (TestSocket, TestSocket) throws -> Void
 ) async throws {
     let socks = try TestSocket()
     let socksPort = try socks.listen()
     let port = try TestSocket().listen()
-    let bridge = LocalProxyBridge(mode: mode)
+    let bridge = LocalProxyBridge(mode: mode, verifyUpstream: verifyUpstream, authorizePeer: { _, _ in true })
     try await bridge.start(listenPort: port, socksPort: socksPort)
     defer { bridge.stop() }
     // Blocking socket reads must not occupy the executor needed for verifyTunnel.
@@ -145,4 +146,52 @@ func whatsAppRelaysOnlyTheFixedDestination(_ channel: WhatsAppChannel) async thr
         try client.write([99])
         #expect(try server.read(1) == [99])
     }
+}
+
+@Test func httpRejectsReplacedSocksPeerBeforeSendingBytes() async throws {
+    let request = Array("CONNECT chat.example:443 HTTP/1.1\r\n\r\n".utf8)
+    try await exercise(.http, request: request, verifyUpstream: { _ in false }) { client, server in
+        let serverBytes = try server.read(1)
+        let clientBytes = try client.read(1)
+        #expect(serverBytes.isEmpty)
+        #expect(clientBytes.isEmpty)
+    }
+}
+
+@Test func httpDeniesLocalPeerBeforeOpeningBackend() async throws {
+    let socks = try TestSocket()
+    let port = try TestSocket().listen()
+    let backend = try socks.listen()
+    let bridge = LocalProxyBridge(verifyUpstream: { _ in true }, authorizePeer: { _, _ in false })
+    try await bridge.start(listenPort: port, socksPort: backend)
+    defer { bridge.stop() }
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        DispatchQueue.global().async {
+            continuation.resume(with: Result {
+                let client = try TestSocket()
+                try client.connect(port: port)
+                #expect(try client.read(1).isEmpty)
+                var pending = pollfd(fd: socks.fd, events: Int16(POLLIN), revents: 0)
+                #expect(poll(&pending, 1, 100) == 0)
+            })
+        }
+    }
+}
+
+@MainActor
+@Test func bridgesForDifferentProfilesRemainAvailable() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let manager = SystemProxyManager(stateURL: directory.appendingPathComponent("system-proxy.json"))
+    var first = ServerProfile.example
+    var second = ServerProfile.example
+    second.id = UUID()
+    // These are short-lived reservations; release before starting the listeners.
+    let firstPort = try TestSocket().listen(), secondPort = try TestSocket().listen()
+    first.systemProxyPort = firstPort
+    second.systemProxyPort = secondPort
+    defer { manager.stopLocalBridge(for: first); manager.stopLocalBridge(for: second) }
+    try await manager.startLocalBridge(for: first, verify: { _ in false })
+    try await manager.startLocalBridge(for: second, verify: { _ in false })
+    try TestSocket().connect(port: firstPort)
+    try TestSocket().connect(port: secondPort)
 }

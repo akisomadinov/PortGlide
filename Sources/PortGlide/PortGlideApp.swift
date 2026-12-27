@@ -16,7 +16,10 @@ struct PortGlideApp: App {
                 .environmentObject(tunnelController)
                 .preferredColorScheme(InterfacePreferences.scheme(scheme))
                 .onAppear { appDelegate.controller = tunnelController }
-                .task { await tunnelController.restoreWhatsApp(in: profileStore.profiles) }
+                .task {
+                    await tunnelController.restoreSystemProxyGuard(in: profileStore.profiles)
+                    await tunnelController.restoreWhatsApp(in: profileStore.profiles)
+                }
         }
         .defaultSize(width: 640, height: 600)
         .windowStyle(.titleBar)
@@ -64,7 +67,15 @@ final class PortGlideAppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = "Сначала выключите системный proxy"
         alert.informativeText = "HTTP/HTTPS proxy macOS всё ещё направлен в PortGlide. Вернитесь в профиль и нажмите «Выключить», чтобы восстановить прежние настройки сети."
         alert.addButton(withTitle: "Вернуться")
-        alert.runModal()
+        alert.addButton(withTitle: "Восстановить сеть и выйти")
+        if alert.runModal() == .alertSecondButtonReturn, let controller {
+            Task {
+                let restored = await controller.restorePersistedNetwork()
+                if restored, let profile = controller.activeDeviceProfile { await controller.stopDeviceVPN(profile) }
+                sender.reply(toApplicationShouldTerminate: restored)
+            }
+            return .terminateLater
+        }
         return .terminateCancel
     }
 }

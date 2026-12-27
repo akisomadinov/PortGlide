@@ -25,7 +25,10 @@ struct ContentView: View {
             }
         }
         .sheet(item: $editedProfile) { profile in
-            ProfileEditor(profile: profile, onSave: store.upsert)
+            ProfileEditor(profile: profile) { updated in
+                guard !controller.isProfileInUse(profile) else { throw UserFacingError("Сначала отключите соединения профиля.") }
+                try store.upsert(updated)
+            }
         }
         .alert(
             "Удалить профиль \(profileToDelete?.name ?? "")?",
@@ -35,7 +38,12 @@ struct ContentView: View {
             ),
             presenting: profileToDelete
         ) { profile in
-            Button("Удалить", role: .destructive) { try? store.remove(profile) }
+            Button("Удалить", role: .destructive) {
+                do {
+                    guard !controller.isProfileInUse(profile) else { throw UserFacingError("Сначала отключите соединения профиля.") }
+                    try store.remove(profile)
+                } catch { store.persistenceError = error.localizedDescription }
+            }
             Button("Отмена", role: .cancel) {}
         } message: { _ in
             Text("Активные соединения сначала нужно выключить вручную.")
@@ -48,6 +56,13 @@ struct ContentView: View {
         } message: {
             Text(store.persistenceError ?? "Неизвестная ошибка")
         }
+        .alert("Системный proxy", isPresented: Binding(
+            get: { controller.proxyRecoveryError != nil },
+            set: { if !$0 { controller.proxyRecoveryError = nil } }
+        )) {
+            Button("Восстановить сеть") { Task { _ = await controller.restorePersistedNetwork() } }
+            Button("Закрыть", role: .cancel) {}
+        } message: { Text(controller.proxyRecoveryError ?? "Проверьте сетевые настройки.") }
         .frame(
             minWidth: 260,
             maxWidth: .infinity,
@@ -79,9 +94,14 @@ struct ContentView: View {
                 Button("Добавить страну", systemImage: "plus", action: addProfile)
                 Menu {
                     Button("Восстановить пример профиля") {
-                        try? store.resetDefaults()
+                        do {
+                            guard !store.profiles.contains(where: controller.isProfileInUse) else {
+                                throw UserFacingError("Сначала отключите все соединения.")
+                            }
+                            try store.resetDefaults()
+                        } catch { store.persistenceError = error.localizedDescription }
                     }
-                    .disabled(SystemProxyManager.hasPersistedSession || controller.activeDeviceProfile != nil || controller.whatsAppOwner != nil)
+                    .disabled(SystemProxyManager.hasPersistedSession || store.profiles.contains(where: controller.isProfileInUse))
                 } label: {
                     Label("Дополнительно", systemImage: "ellipsis.circle")
                 }

@@ -2,6 +2,7 @@
 """Loopback SOCKS5. Route approved VPN hosts on the Mac and public traffic over SSH."""
 import asyncio
 import ipaddress
+import os
 import re
 import signal
 import socket
@@ -10,6 +11,7 @@ import sys
 import subprocess
 from pathlib import Path
 from portglide_desktop import has_host_route, selected_profile
+from portglide_peer import PeerAuthority
 
 
 async def address(reader, kind):
@@ -47,6 +49,7 @@ async def exchange(left_reader, left_writer, right_reader, right_writer):
     finally:
         for task in tasks:
             task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def native_owns(profile_id, host, interface):
@@ -83,12 +86,148 @@ def destination_key(host):
     return str(value)
 
 
+def valid_host(host):
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        name = host.removesuffix(".")
+        try:
+            socket.inet_aton(name)
+            return False  # Reject ambiguous noncanonical IPv4 text before DNS or routing.
+        except OSError:
+            pass
+        return (0 < len(name) <= 253 and all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?", part)
+                                             for part in name.split(".")))
+
+
+def private_destination(host):
+    name = destination_key(host)
+    try:
+        ip = ipaddress.ip_address(name)
+        return not ip.is_global or ip.is_multicast or ip.is_reserved
+    except ValueError:
+        return "." not in name or name.endswith((".local", ".internal", ".lan", ".corp", ".home", ".test", ".invalid"))
+
+
+class SSHBackend:
+    """Use isolated direct SSH streams, without a reusable local control endpoint."""
+    def __init__(self, alias, config_file=None):
+        self.alias = alias
+        self.command = ["/usr/bin/ssh"] + (["-F", config_file] if config_file else [])
+        self.monitor = None
+        self.children = {}
+        self.lock = asyncio.Lock()
+        self.handshakes = asyncio.Semaphore(8)
+        self.closed = False
+
+    async def launch(self, target=None):
+        options = ["-vv", "-T", "-a", "-x", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+                   "-o", "ControlPersist=no", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
+                   "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+                   "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+        mode = ["-W", target] if target else ["-N"]
+        child = await asyncio.create_subprocess_exec(*self.command, *options, *mode, "--", self.alias,
+            stdin=asyncio.subprocess.PIPE if target else subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE if target else subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE, env={**os.environ, "LC_ALL": "C"})
+        self.children[child] = None
+        return child
+
+    @staticmethod
+    async def discard(reader):
+        if reader:
+            while await reader.read(4096):
+                pass
+
+    async def ready(self, child, marker):
+        async def confirmed():
+            while line := await child.stderr.readline():
+                if line.startswith(marker) or (marker == b"debug1: Authenticated to " and line.startswith(b"Authenticated to ")):
+                    return True
+            return False
+        if not await asyncio.wait_for(confirmed(), 12) or child.returncode is not None or self.closed:
+            raise OSError("SSH forwarding rejected")
+        drain = asyncio.create_task(self.discard(child.stderr))
+        self.children[child] = drain
+        return drain
+
+    async def start(self):
+        async with self.lock:
+            if self.closed:
+                raise OSError("SSH backend closed")
+            if self.monitor and self.monitor.returncode is None:
+                return
+            self.monitor = await self.launch()
+            try:
+                await self.ready(self.monitor, b"debug1: Authenticated to ")
+            except BaseException:
+                await self.finish(self.monitor)
+                self.monitor = None
+                raise
+
+    async def connect(self, host, port):
+        if not valid_host(host) or not 1 <= port <= 65535:
+            raise ValueError("Invalid address")
+        await self.start()
+        target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        await asyncio.wait_for(self.handshakes.acquire(), 20)
+        try:
+            if self.closed:
+                raise OSError("SSH backend closed")
+            child = await self.launch(target)
+            try:
+                drain = await self.ready(child, b"debug2: channel 0: open confirm ")
+                return child.stdout, child.stdin, child, drain
+            except BaseException:
+                await self.finish(child)
+                raise
+        finally:
+            self.handshakes.release()
+
+    async def finish(self, child):
+        if child not in self.children:
+            return
+        drain = self.children.pop(child)
+        if child.stdin:
+            child.stdin.close()
+        tasks = [drain or asyncio.create_task(self.discard(child.stderr)),
+                 asyncio.create_task(self.discard(child.stdout))]
+        try:
+            if child.returncode is None:
+                try:
+                    child.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(child.wait(), 2)
+                except asyncio.TimeoutError:
+                    try:
+                        child.kill()
+                    except ProcessLookupError:
+                        pass
+                    await asyncio.wait_for(child.wait(), 2)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def close(self):
+        self.closed = True
+        await asyncio.gather(*(self.finish(child) for child in list(self.children)), return_exceptions=True)
+        self.monitor = None
+
+
 class Proxy:
-    def __init__(self, profile_id, hosts, upstream):
+    def __init__(self, profile_id, hosts, upstream, work_backend=None, authority=None):
         self.profile_id, self.hosts, self.upstream = profile_id, hosts, upstream
+        self.work_backend, self.authority = work_backend, authority
         self.interface = None
         self.work_connections = set()
         self.active = 0
+        self.sessions = set()
+        self.tasks = set()
+        self.closed = False
 
     def change_interface(self, interface):
         if interface != self.interface:
@@ -107,19 +246,31 @@ class Proxy:
             await asyncio.wait_for(asyncio.get_running_loop().sock_connect(sock, (host, port)), 8)
             if self.interface != interface:
                 raise OSError("VPN changed")
-            return await asyncio.open_connection(sock=sock)
+            reader, writer = await asyncio.open_connection(sock=sock)
+            if self.interface != interface:
+                writer.close()
+                raise OSError("VPN changed")
+            self.work_connections.add(writer)
+            return reader, writer
         except BaseException:
             sock.close()
             raise
 
     async def connection(self, reader, writer):
-        if self.active >= 128:
+        if self.closed or self.active >= 128:
             writer.close()
             return
         self.active += 1
-        upstream = None
+        self.sessions.add(writer)
+        self.tasks.add(asyncio.current_task())
+        upstream = backend = child = drain = None
         responded = False
         try:
+            if not self.authority or not await asyncio.to_thread(self.authority.authorize,
+                    writer.get_extra_info("peername"), writer.get_extra_info("sockname")):
+                return
+            if self.closed or writer.is_closing():
+                return
             version, count = await asyncio.wait_for(reader.readexactly(2), 8)
             methods = await asyncio.wait_for(reader.readexactly(count), 8)
             if version != 5 or 0 not in methods:
@@ -130,98 +281,151 @@ class Proxy:
             header = await asyncio.wait_for(reader.readexactly(4), 8)
             if header[:3] != b"\x05\x01\x00":
                 raise ValueError("CONNECT required")
-            host, raw = await asyncio.wait_for(address(reader, header[3]), 8)
-            port_data = await asyncio.wait_for(reader.readexactly(2), 8)
-            port, = struct.unpack("!H", port_data)
+            host, _ = await asyncio.wait_for(address(reader, header[3]), 8)
+            port, = struct.unpack("!H", await asyncio.wait_for(reader.readexactly(2), 8))
+            if not valid_host(host) or not port:
+                raise ValueError("Invalid address")
             work_address = self.hosts.get(destination_key(host))
-            if work_address is not None:
-                # Only the TCP destination changes. HTTP Host and TLS SNI stay with the client.
+            if self.profile_id and work_address is not None:
                 source, upstream = await self.open_work(work_address, port)
-                self.work_connections.add(upstream)
-                reply = b"\x05\x00\x00\x01" + bytes(6)
             else:
-                source, upstream = await asyncio.open_connection("127.0.0.1", self.upstream)
-                upstream.write(b"\x05\x01\x00")
-                if await asyncio.wait_for(source.readexactly(2), 8) != b"\x05\x00":
-                    raise OSError("SSH SOCKS unavailable")
-                upstream.write(header + raw + port_data)
-                await upstream.drain()
-                prefix = await asyncio.wait_for(source.readexactly(4), 15)
-                _, bound = await asyncio.wait_for(address(source, prefix[3]), 8)
-                reply = prefix + bound + await asyncio.wait_for(source.readexactly(2), 8)
-            writer.write(reply)
+                if self.profile_id and private_destination(host):
+                    raise OSError("Register the work address first")
+                backend = self.work_backend if self.work_backend and (work_address or private_destination(host)) else self.upstream
+                source, upstream, child, drain = await backend.connect(work_address or host, port)
+            writer.write(b"\x05\x00\x00\x01" + bytes(6))
             responded = True
             await writer.drain()
-            if reply[1] == 0:
-                await exchange(reader, writer, source, upstream)
+            await exchange(reader, writer, source, upstream)
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError):
             if not responded:
                 writer.write(b"\x05\x01\x00\x01" + bytes(6))
         finally:
             self.active -= 1
+            self.sessions.discard(writer)
+            self.tasks.discard(asyncio.current_task())
             if upstream:
                 self.work_connections.discard(upstream)
                 upstream.close()
+            if child:
+                await backend.finish(child)
+            if drain:
+                drain.cancel()
             writer.close()
+
+    async def desktop(self, reader, writer, host, port):
+        if self.closed or self.active >= 8:
+            writer.close()
+            return
+        self.active += 1
+        self.sessions.add(writer)
+        self.tasks.add(asyncio.current_task())
+        child = upstream = drain = None
+        try:
+            if not self.authority or not await asyncio.to_thread(self.authority.authorize,
+                    writer.get_extra_info("peername"), writer.get_extra_info("sockname")):
+                return
+            if self.closed or writer.is_closing():
+                return
+            source, upstream, child, drain = await self.upstream.connect(host, port)
+            await exchange(reader, writer, source, upstream)
+        except (OSError, ValueError, asyncio.TimeoutError):
+            pass
+        finally:
+            self.active -= 1
+            self.sessions.discard(writer)
+            self.tasks.discard(asyncio.current_task())
+            if upstream:
+                upstream.close()
+            if child:
+                await self.upstream.finish(child)
+            if drain:
+                drain.cancel()
+            writer.close()
+
+    async def close(self):
+        self.closed = True
+        if self.authority:
+            self.authority.cancel()
+        self.change_interface(None)
+        for writer in list(self.sessions):
+            writer.close()
+        tasks = list(self.tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def read_config():
+    import json
+    def read_exact(size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = os.read(0, size - len(data))
+            if not chunk:
+                raise ValueError("Incomplete configuration")
+            data.extend(chunk)
+        return data
+    size, = struct.unpack("!I", read_exact(4))
+    if not 0 < size <= 128 * 1024:
+        raise ValueError("Invalid configuration")
+    return json.loads(read_exact(size))
 
 
 async def main():
-    alias, port, profile_id, *hosts = sys.argv[1:]
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", alias) or not re.fullmatch(r"[0-9]+", profile_id):
+    config = read_config()
+    alias, port = config["alias"], int(config["port"])
+    work_alias = config.get("workAlias")
+    profile_id = config.get("profileID")
+    for value in (alias, work_alias):
+        if value is not None and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", value):
+            raise ValueError("Invalid alias")
+    if not 1024 <= port <= 65535 or (profile_id and not re.fullmatch(r"[0-9]+", profile_id)):
         raise ValueError("Invalid profile")
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        backend = reservation.getsockname()[1]
     stopped = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
-    proxy = Proxy(profile_id, work_destinations(hosts), backend)
-    ssh = await asyncio.create_subprocess_exec("/usr/bin/ssh", "-N", "-D", f"127.0.0.1:{backend}",
-            "-a", "-x", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-            "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8", "--", alias,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    authority = PeerAuthority(os.getppid())
+    backend = SSHBackend(alias)
+    work_backend = SSHBackend(work_alias) if work_alias else None
+    reader = asyncio.StreamReader()
+    transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    if profile_id:
+        hosts = work_destinations(config.get("hosts", []))
+    else:
+        hosts = {destination_key(host): host for host in config.get("hosts", []) if valid_host(host)}
+    proxy = Proxy(profile_id, hosts, backend, work_backend, authority)
+    async def track():
+        while line := await reader.readline():
+            value = line.decode("ascii").strip()
+            proxy.change_interface(value if re.fullmatch(r"utun[0-9]+", value) else None)
+    controls = asyncio.create_task(track())
+    shutdown = asyncio.create_task(stopped.wait())
+    startup = asyncio.create_task(backend.start())
+    monitor = None
     try:
-        # Only publish the front port after our SSH process owns the backend listener.
-        for _ in range(65):
-            if stopped.is_set():
-                return
-            if ssh.returncode is not None:
-                raise OSError("SSH exited")
-            if await asyncio.to_thread(lambda: subprocess.run(
-                    ["/usr/sbin/lsof", "-nP", "-a", "-p", str(ssh.pid), f"-iTCP@127.0.0.1:{backend}", "-sTCP:LISTEN"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0):
-                break
-            await asyncio.sleep(.15)
-        else:
-            raise TimeoutError("SSH did not start")
-        async with await asyncio.start_server(proxy.connection, "127.0.0.1", int(port)) as service:
-            reader = asyncio.StreamReader()
-            transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-            async def track():
-                while True:
-                    line = await reader.readline()
-                    if not line:
-                        return
-                    value = line.decode("ascii").strip()
-                    proxy.change_interface(value if re.fullmatch(r"utun[0-9]+", value) else None)
-            inputs = asyncio.create_task(track())
-            exit_ssh = asyncio.create_task(ssh.wait())
-            shutdown = asyncio.create_task(stopped.wait())
-            try:
-                await asyncio.wait([inputs, exit_ssh, shutdown], return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                inputs.cancel()
-                exit_ssh.cancel()
-                shutdown.cancel()
-                transport.close()
-                proxy.change_interface(None)
+        done, _ = await asyncio.wait([startup, controls, shutdown], return_when=asyncio.FIRST_COMPLETED)
+        if startup not in done or controls in done or shutdown in done:
+            return
+        await startup
+        target = config.get("desktop")
+        handler = proxy.connection if target is None else lambda r, w: proxy.desktop(r, w, target["host"], target["port"])
+        monitor = asyncio.create_task(backend.monitor.wait())
+        async with await asyncio.start_server(handler, "127.0.0.1", port):
+            await asyncio.wait([controls, monitor, shutdown], return_when=asyncio.FIRST_COMPLETED)
     finally:
-        if ssh.returncode is None:
-            ssh.terminate()
-            await ssh.wait()
+        for task in (controls, shutdown, startup, monitor):
+            if task:
+                task.cancel()
+        await asyncio.gather(*(task for task in (controls, shutdown, startup, monitor) if task), return_exceptions=True)
+        transport.close()
+        await proxy.close()
+        await backend.close()
+        if work_backend:
+            await work_backend.close()
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except (OSError, ValueError, asyncio.TimeoutError) as error:
+    except (OSError, ValueError, KeyError, TypeError, asyncio.TimeoutError) as error:
         sys.exit("Proxy unavailable (" + type(error).__name__ + ")")

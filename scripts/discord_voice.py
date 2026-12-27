@@ -1,6 +1,5 @@
 """User-side owner. Keep SSH, its credentials and all profile data out of the admin helper."""
 import os
-from pathlib import Path
 import re
 import select
 import shlex
@@ -37,14 +36,11 @@ def connect(listener, admin, deadline):
     raise RuntimeError("Authorization cancelled")
 
 
-def start(alias):
+def start(alias, helper, remote):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", alias):
         raise ValueError("Invalid alias")
-    folder = Path(__file__).parent
-    remote = (folder / "discord_relay.py").read_text()
-    helper = (folder / "discord_route.py").read_text()
-    # Read both resources before prompting. The elevated interpreter opens no
-    # scripts, configuration, SSH key, or other file from a user-writable path.
+    # The running app verifies and supplies the exact source bytes before we request authorization.
+    # The elevated interpreter never opens scripts or configuration from user-writable paths.
     prompt = '''on run argv
         set command to "/usr/bin/python3 -I -S -B -c " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv)
         do shell script command with prompt "PortGlide: временный маршрут для голоса и видео Discord" with administrator privileges
@@ -87,4 +83,4 @@ def start(alias):
 
 
 if __name__ == "__main__":
-    start(sys.argv[1])
+    start(*sys.argv[1:])

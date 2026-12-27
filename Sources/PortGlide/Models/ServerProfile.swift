@@ -7,6 +7,7 @@ struct ServerProfile: Codable, Identifiable, Hashable {
     var flag: String
     var sshAlias: String
     var proxySSHAlias: String?
+    var serverWorkHosts: [String]?
     var proxyPort: Int
     var systemProxyPort: Int
     var rdpLocalPort: Int
@@ -65,6 +66,7 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         case flag
         case sshAlias
         case proxySSHAlias
+        case serverWorkHosts
         case proxyPort
         case systemProxyPort
         case rdpLocalPort
@@ -83,6 +85,7 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         flag = try container.decode(String.self, forKey: .flag)
         sshAlias = try container.decode(String.self, forKey: .sshAlias)
         proxySSHAlias = try container.decodeIfPresent(String.self, forKey: .proxySSHAlias)
+        serverWorkHosts = try container.decodeIfPresent([String].self, forKey: .serverWorkHosts)
         proxyPort = try container.decode(Int.self, forKey: .proxyPort)
         systemProxyPort = try container.decodeIfPresent(Int.self, forKey: .systemProxyPort)
             ?? Self.defaultSystemProxyPort(for: proxyPort)
@@ -109,6 +112,9 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         if usesPrivateServerVPN && (deviceVPN != nil || remoteVPNIdentityPath?.hasPrefix("/") != true) {
             throw UserFacingError("Укажите локальный файл клиентского сертификата для VPN на VPS.")
         }
+        guard (serverWorkHosts ?? []).count <= 128, (serverWorkHosts ?? []).allSatisfy(Self.isTargetHost) else {
+            throw ProfileValidationError.invalidTargetHost
+        }
         let localPorts = [proxyPort, systemProxyPort, rdpLocalPort] + [deviceVPN?.relayPort].compactMap { $0 }
         if let deviceVPN {
             let hosts = Set((deviceVPN.workHosts ?? []) + [rdpTargetHost])
@@ -128,14 +134,14 @@ struct ServerProfile: Codable, Identifiable, Hashable {
             throw ProfileValidationError.invalidLocalPort
         }
         guard Set(localPorts).count == localPorts.count else { throw ProfileValidationError.duplicateLocalPort }
-        guard Self.matches(rdpTargetHost, pattern: #"^[A-Za-z0-9._:-]+$"#) else {
+        guard Self.isTargetHost(rdpTargetHost) else {
             throw ProfileValidationError.invalidTargetHost
         }
         guard (1...65535).contains(rdpTargetPort) else {
             throw ProfileValidationError.invalidTargetPort
         }
         if !remoteVPNService.isEmpty,
-           !Self.matches(remoteVPNService, pattern: #"^[A-Za-z0-9@_.-]+$"#) {
+           !Self.matches(remoteVPNService, pattern: #"^[A-Za-z0-9@_.][A-Za-z0-9@_.-]*$"#) {
             throw ProfileValidationError.invalidServiceName
         }
 
@@ -149,8 +155,17 @@ struct ServerProfile: Codable, Identifiable, Hashable {
         return copy
     }
 
+    static func isTargetHost(_ host: String) -> Bool {
+        if IPv4Address(host) != nil || IPv6Address(host) != nil { return true }
+        let candidate = host.hasSuffix(".") ? String(host.dropLast()) : host
+        guard !candidate.isEmpty, candidate.utf8.count <= 253 else { return false }
+        return candidate.split(separator: ".", omittingEmptySubsequences: false).allSatisfy {
+            matches(String($0), pattern: #"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$"#)
+        }
+    }
+
     private static func matches(_ value: String, pattern: String) -> Bool {
-        value.range(of: pattern, options: .regularExpression) != nil
+        value.range(of: pattern, options: .regularExpression) == value.startIndex..<value.endIndex
     }
 
     static func defaultSystemProxyPort(for proxyPort: Int) -> Int {

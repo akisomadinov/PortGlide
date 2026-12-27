@@ -11,14 +11,14 @@ struct RemoteVPNIdentity: Encodable {
         guard let path = profile.remoteVPNIdentityPath else {
             throw UserFacingError("Не указан файл сертификата VPN.")
         }
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw UserFacingError("Не удалось открыть локальный файл сертификата VPN.") }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var metadata = stat()
         guard fstat(fd, &metadata) == 0, metadata.st_uid == getuid(),
               metadata.st_mode & S_IFMT == S_IFREG, metadata.st_mode & 0o077 == 0,
               metadata.st_size > 0, metadata.st_size <= 1024 * 1024,
-              let data = try file.readToEnd(), let text = String(data: data, encoding: .utf8) else {
+              let data = try file.read(upToCount: 1024 * 1024 + 1), data.count <= 1024 * 1024, let text = String(data: data, encoding: .utf8) else {
             throw UserFacingError("Файл сертификата должен принадлежать вам и быть доступен только владельцу.")
         }
         func section(_ tag: String) throws -> String {

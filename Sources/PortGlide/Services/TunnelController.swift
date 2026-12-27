@@ -61,6 +61,7 @@ final class TunnelController: ObservableObject {
     @Published private(set) var applicationStates: [String: ConnectionState] = [:]
 
     @Published private(set) var whatsAppOwner: UUID?
+    @Published var proxyRecoveryError: String?
     private let whatsAppProxy = WhatsAppProxy()
     private let discordVoice = DiscordVoice()
     private var whatsAppTunnelPID: Int32?
@@ -80,9 +81,17 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    private func ownsProxy(_ pid: Int32, _ arguments: String, _ profile: ServerProfile) -> Bool {
-        if profile.deviceVPN != nil { return deviceSOCKS.owns(pid, profile: profile) }
-        return matchesTunnel(arguments, profile: profile, marker: "-D")
+    private func ownsProxy(_ pid: Int32, _ profile: ServerProfile) -> Bool {
+        deviceSOCKS.owns(pid, profile: profile)
+    }
+
+    private func upstreamVerifier(_ profile: ServerProfile) -> ProxyUpstreamVerifier {
+        { [weak self] localPort in
+            guard let self, let process = self.deviceSOCKS.process(for: profile) else { return false }
+            let pid = process.processIdentifier
+            let owner = await LocalPeerAccess.shared.socketOwner(source: profile.proxyPort, destination: localPort)
+            return owner == pid && self.deviceSOCKS.owns(pid, profile: profile)
+        }
     }
 
     func state(for profile: ServerProfile) -> ProfileConnectionState {
@@ -99,6 +108,17 @@ final class TunnelController: ObservableObject {
 
     func isProfileInUse(_ profile: ServerProfile) -> Bool {
         hasSystemProxySession(for: profile) || managesVPN(profile) || whatsAppOwner == profile.id
+            || discordVoice.isRunning(for: profile) || deviceSOCKS.isRunning(profile)
+            || hasManagedApplications(for: profile) || !pendingApplicationIDs.isEmpty
+            || state(for: profile).proxy.isWorking || state(for: profile).rdp.isWorking
+            || state(for: profile).systemProxy.isWorking || state(for: profile).localVPN.isWorking
+            || state(for: profile).remoteVPN.isWorking || state(for: profile).remoteVPN.isActive
+    }
+
+    private func hasManagedApplications(for profile: ServerProfile) -> Bool {
+        ManagedApplication.supported.contains { application in
+            launchedApplications[application.id]?.profileID == profile.id && isApplicationRunning(application)
+        }
     }
 
     func checkSSH(_ rawProfile: ServerProfile) async {
@@ -121,19 +141,23 @@ final class TunnelController: ObservableObject {
         guard let profile = try? rawProfile.validated() else { return }
         let proxyPID = await listenerPID(on: profile.proxyPort)
         if !state(for: profile).proxy.isWorking, let proxyPID {
-            let arguments = await processArguments(pid: proxyPID)
-            if profile.usesPrivateServerVPN && ownsProxy(proxyPID, arguments, profile) {
-                try? await systemProxyManager.startLocalBridge(for: profile)
+            if ownsProxy(proxyPID, profile) {
+                try? await systemProxyManager.startLocalBridge(for: profile, verify: upstreamVerifier(profile))
+            } else {
+                systemProxyManager.stopLocalBridge(for: profile, keepListener: hasManagedApplications(for: profile))
+                if discordVoice.isRunning(for: profile) { discordVoice.connectionLost() }
             }
             update(
                 profile.id,
                 \.proxy,
-                ownsProxy(proxyPID, arguments, profile)
+                ownsProxy(proxyPID, profile)
                     ? .active("Работает · PID \(proxyPID)")
                     : .failed("Порт занят другим процессом · PID \(proxyPID)")
             )
         } else if !state(for: profile).proxy.isWorking {
             update(profile.id, \.proxy, .idle)
+            systemProxyManager.stopLocalBridge(for: profile, keepListener: hasManagedApplications(for: profile))
+            if discordVoice.isRunning(for: profile) { discordVoice.connectionLost() }
         }
         if whatsAppOwner == profile.id, !state(for: profile).whatsApp.isWorking,
            !state(for: profile).proxy.isWorking,
@@ -144,7 +168,7 @@ final class TunnelController: ObservableObject {
         if !state(for: profile).systemProxy.isWorking {
             let systemProxyState = await systemProxyManager.state(
                 for: profile,
-                socksIsActive: state(for: profile).proxy.isActive
+                socksIsActive: proxyPID.map { ownsProxy($0, profile) } == true, verify: upstreamVerifier(profile)
             )
             update(profile.id, \.systemProxy, systemProxyState)
         }
@@ -166,8 +190,7 @@ final class TunnelController: ObservableObject {
         let rdpPID = await listenerPID(on: profile.rdpLocalPort)
         let remoteVPNIsActive = state(for: profile).remoteVPN.isWorking ? nil : await refreshRemoteVPN(profile)
         if !state(for: profile).rdp.isWorking, let rdpPID {
-            let arguments = await processArguments(pid: rdpPID)
-            if !matchesTunnel(arguments, profile: profile, marker: "-L") {
+            if !deviceSOCKS.owns(rdpPID, profile: profile, kind: .rdp) {
                 update(profile.id, \.rdp, .failed("Порт занят другим процессом · PID \(rdpPID)"))
             } else if remoteVPNIsActive == false {
                 update(profile.id, \.rdp, .warning("Туннель открыт, но OpenVPN выключен"))
@@ -180,27 +203,23 @@ final class TunnelController: ObservableObject {
     }
 
     func startProxy(_ rawProfile: ServerProfile) async {
+        if state(for: rawProfile).proxy.isWorking {
+            for _ in 0..<80 where state(for: rawProfile).proxy.isWorking { try? await Task.sleep(nanoseconds: 250_000_000) }
+            return
+        }
         await perform(rawProfile, keyPath: \.proxy, working: "Запуск SOCKS5…") { profile in
             if let pid = await self.listenerPID(on: profile.proxyPort) {
-                let args = await self.processArguments(pid: pid)
-                guard self.ownsProxy(pid, args, profile) else {
+                guard self.ownsProxy(pid, profile) else {
                     throw UserFacingError("Порт \(profile.proxyPort) занят другим процессом PID \(pid).")
                 }
-                try await self.systemProxyManager.startLocalBridge(for: profile)
+                try await self.systemProxyManager.startLocalBridge(for: profile, verify: self.upstreamVerifier(profile))
                 return .active("Уже работает · PID \(pid)")
             }
-            let process: Process
-            if profile.deviceVPN != nil {
-                let interface = self.deviceConnection.owner == profile.id ? self.deviceConnection.nativeInterface : nil
-                process = try self.deviceSOCKS.launch(profile, interface: interface)
-            } else {
-                process = try self.runner.launch("/usr/bin/ssh", arguments: SSHCommands.proxy(for: profile))
-            }
-            self.launchedProcesses[self.processKey(profile, "proxy")] = process
-            let pid = try await self.waitForPort(profile.proxyPort, process: process, attempts: profile.deviceVPN == nil ? 30 : 65)
-            let arguments = await self.processArguments(pid: pid)
-            guard self.ownsProxy(pid, arguments, profile) else { throw UserFacingError("Порт SOCKS5 уже занят.") }
-            do { try await self.systemProxyManager.startLocalBridge(for: profile) }
+            let interface = self.deviceConnection.owner == profile.id ? self.deviceConnection.nativeInterface : nil
+            let process = try self.deviceSOCKS.launch(profile, interface: interface)
+            let pid = try await self.waitForPort(profile.proxyPort, process: process, attempts: 80)
+            guard self.ownsProxy(pid, profile) else { throw UserFacingError("Порт SOCKS5 уже занят.") }
+            do { try await self.systemProxyManager.startLocalBridge(for: profile, verify: self.upstreamVerifier(profile)) }
             catch { return .warning("SOCKS5 работает. HTTP-порт \(profile.systemProxyPort) недоступен.") }
             return .active("127.0.0.1:\(profile.proxyPort) · PID \(pid)")
         }
@@ -214,17 +233,27 @@ final class TunnelController: ObservableObject {
             await stopSystemProxy(rawProfile)
             guard !systemProxyManager.hasSession(for: rawProfile) else { return }
         }
-        if rawProfile.deviceVPN != nil {
-            await perform(rawProfile, keyPath: \.proxy, working: "Отключение прокси…") { profile in
-                try await self.deviceSOCKS.stop(profile)
-                self.systemProxyManager.stopLocalBridge()
-                self.launchedProcesses.removeValue(forKey: self.processKey(profile, "proxy"))
-                return .idle
-            }
-            return
+        await perform(rawProfile, keyPath: \.proxy, working: "Отключение прокси…") { profile in
+            try await self.deviceSOCKS.stop(profile)
+            self.systemProxyManager.stopLocalBridge(for: profile, keepListener: self.hasManagedApplications(for: profile))
+            return .idle
         }
-        await stop(rawProfile, kind: "proxy", keyPath: \.proxy, port: rawProfile.proxyPort, marker: "-D")
-        if await listenerPID(on: rawProfile.proxyPort) == nil { systemProxyManager.stopLocalBridge() }
+    }
+
+    func restoreSystemProxyGuard(in profiles: [ServerProfile]) async {
+        do { try await systemProxyManager.protectPersistedEndpoint(in: profiles, verifier: upstreamVerifier) }
+        catch { proxyRecoveryError = error.localizedDescription }
+    }
+
+    func restorePersistedNetwork() async -> Bool {
+        do {
+            try await systemProxyManager.restoreStoredSession()
+            proxyRecoveryError = nil
+            return true
+        } catch {
+            proxyRecoveryError = error.localizedDescription
+            return false
+        }
     }
 
     func restoreWhatsApp(in profiles: [ServerProfile]) async {
@@ -248,15 +277,14 @@ final class TunnelController: ObservableObject {
                 await self.startProxy(profile)
             }
             guard let pid = await self.listenerPID(on: profile.proxyPort),
-                  self.ownsProxy(pid, await self.processArguments(pid: pid), profile) else {
+                  self.ownsProxy(pid, profile) else {
                 throw UserFacingError("Не удалось подтвердить SOCKS5 выбранного профиля.")
             }
             self.whatsAppTunnelPID = pid
-            try await self.whatsAppProxy.start(socksPort: profile.proxyPort) { [weak self] in
+            try await self.whatsAppProxy.start(socksPort: profile.proxyPort, verifyUpstream: self.upstreamVerifier(profile)) { [weak self] in
                 guard let self, self.whatsAppOwner == profile.id, self.whatsAppTunnelPID == pid,
                       await self.listenerPID(on: profile.proxyPort) == pid else { return false }
-                let args = await self.processArguments(pid: pid)
-                return self.ownsProxy(pid, args, profile)
+                return self.ownsProxy(pid, profile)
             }
             UserDefaults.standard.set(profile.id.uuidString, forKey: self.whatsAppPreference)
             return .active("Прокси работает")
@@ -287,11 +315,10 @@ final class TunnelController: ObservableObject {
             guard let pid = await listenerPID(on: profile.proxyPort) else {
                 throw UserFacingError("SOCKS5 не запустился. Проверьте SSH и повторите.")
             }
-            let arguments = await processArguments(pid: pid)
-            guard ownsProxy(pid, arguments, profile) else {
+            guard ownsProxy(pid, profile) else {
                 throw UserFacingError("Порт \(profile.proxyPort) занят не туннелем выбранной страны.")
             }
-            try await systemProxyManager.enable(for: profile)
+            try await systemProxyManager.enable(for: profile, verify: upstreamVerifier(profile))
             update(profile.id, \.systemProxy, .active("Системный proxy включён"))
         } catch {
             update(rawProfile.id, \.systemProxy, .failed(error.localizedDescription))
@@ -324,22 +351,23 @@ final class TunnelController: ObservableObject {
             }
 
             if let pid = await self.listenerPID(on: profile.rdpLocalPort) {
-                let args = await self.processArguments(pid: pid)
-                guard self.matchesTunnel(args, profile: profile, marker: "-L") else {
+                guard self.deviceSOCKS.owns(pid, profile: profile, kind: .rdp) else {
                     throw UserFacingError("Порт \(profile.rdpLocalPort) занят другим процессом PID \(pid).")
                 }
             } else {
-                let process = try self.runner.launch("/usr/bin/ssh", arguments: SSHCommands.rdp(for: profile))
-                self.launchedProcesses[self.processKey(profile, "rdp")] = process
-                _ = try await self.waitForPort(profile.rdpLocalPort, process: process)
+                let process = try self.deviceSOCKS.launch(profile, interface: nil, kind: .rdp)
+                _ = try await self.waitForPort(profile.rdpLocalPort, process: process, attempts: 80)
             }
-            let pid = await self.listenerPID(on: profile.rdpLocalPort)
-            return .active("127.0.0.1:\(profile.rdpLocalPort) · PID \(pid ?? 0)")
+            guard let pid = await self.listenerPID(on: profile.rdpLocalPort),
+                  self.deviceSOCKS.owns(pid, profile: profile, kind: .rdp) else {
+                throw UserFacingError("RDP-туннель недоступен.")
+            }
+            return .active("127.0.0.1:\(profile.rdpLocalPort) · PID \(pid)")
         }
     }
 
     func stopRDP(_ rawProfile: ServerProfile) async {
-        await stop(rawProfile, kind: "rdp", keyPath: \.rdp, port: rawProfile.rdpLocalPort, marker: "-L")
+        await stopRDPProcess(rawProfile)
     }
 
     func startRemoteVPN(_ rawProfile: ServerProfile) async {
@@ -350,7 +378,7 @@ final class TunnelController: ObservableObject {
                 return .active("Включено на \(profile.name)")
             }
             do {
-                _ = try await self.runner.run("/usr/bin/ssh", arguments: SSHCommands.startRemoteVPN(for: profile))
+                _ = try await self.runner.run("/usr/bin/ssh", arguments: SSHCommands.startRemoteVPN(for: profile), timeout: 120)
             } catch {
                 throw self.friendlyVPNError(error, profile: profile)
             }
@@ -371,7 +399,7 @@ final class TunnelController: ObservableObject {
         await perform(rawProfile, keyPath: \.remoteVPN, working: "Выключение OpenVPN…") { profile in
             try self.requireRemoteVPNService(profile)
             do {
-                _ = try await self.runner.run("/usr/bin/ssh", arguments: SSHCommands.stopRemoteVPN(for: profile))
+                _ = try await self.runner.run("/usr/bin/ssh", arguments: SSHCommands.stopRemoteVPN(for: profile), timeout: 120)
             } catch {
                 throw self.friendlyVPNError(error, profile: profile)
             }
@@ -415,7 +443,7 @@ final class TunnelController: ObservableObject {
         }
         let identity = try RemoteVPNIdentity(profile: profile, credentials: credentials)
         let result = try await runner.run("/usr/bin/ssh", arguments: SSHCommands.sendVPNCredentials(action, for: profile),
-                                          requireSuccess: false, input: try JSONEncoder().encode(identity))
+                                          requireSuccess: false, input: try JSONEncoder().encode(identity), timeout: 185)
         switch result.status {
         case 0: return
         case 2: throw UserFacingError("VPS отклонил формат данных VPN. Проверьте профиль и логин.")
@@ -487,8 +515,7 @@ final class TunnelController: ObservableObject {
             guard let pid = await listenerPID(on: profile.rdpLocalPort) else {
                 throw UserFacingError("RDP-туннель выключен. Сначала нажмите «Включить».")
             }
-            let arguments = await processArguments(pid: pid)
-            guard matchesTunnel(arguments, profile: profile, marker: "-L") else {
+            guard deviceSOCKS.owns(pid, profile: profile, kind: .rdp) else {
                 throw UserFacingError("Локальный RDP-порт занят другим процессом PID \(pid).")
             }
             let remoteCheck = try await runner.run(
@@ -544,12 +571,11 @@ final class TunnelController: ObservableObject {
             guard let pid = await listenerPID(on: profile.proxyPort) else {
                 throw UserFacingError("Сначала включите SOCKS5 Proxy для страны \(profile.name).")
             }
-            let tunnelArguments = await processArguments(pid: pid)
-            guard ownsProxy(pid, tunnelArguments, profile) else {
+            guard ownsProxy(pid, profile) else {
                 throw UserFacingError("Порт \(profile.proxyPort) занят не туннелем выбранной страны.")
             }
             if application.supportsProxyRelaunch {
-                try await systemProxyManager.startLocalBridge(for: profile)
+                try await systemProxyManager.startLocalBridge(for: profile, verify: upstreamVerifier(profile))
             }
             guard !isApplicationRunning(application) else {
                 refreshRunningApplication(application, profile: profile)
@@ -636,11 +662,11 @@ final class TunnelController: ObservableObject {
         applicationStates[key] = .working("Проверка прокси…")
         if await listenerPID(on: profile.proxyPort) == nil { await startProxy(profile) }
         guard let pid = await listenerPID(on: profile.proxyPort),
-              ownsProxy(pid, await processArguments(pid: pid), profile) else {
+              ownsProxy(pid, profile) else {
             applicationStates[key] = .failed("Прокси пока недоступен.")
             return
         }
-        do { try await systemProxyManager.startLocalBridge(for: profile) }
+        do { try await systemProxyManager.startLocalBridge(for: profile, verify: upstreamVerifier(profile)) }
         catch { applicationStates[key] = .failed("Локальный HTTP-прокси недоступен."); return }
         if application.id == "discord" {
             let proxied = await alreadyProxiedDiscord(application, profile: profile)
@@ -676,21 +702,9 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    private func stop(
-        _ rawProfile: ServerProfile,
-        kind: String,
-        keyPath: WritableKeyPath<ProfileConnectionState, ConnectionState>,
-        port: Int,
-        marker: String
-    ) async {
-        await perform(rawProfile, keyPath: keyPath, working: "Остановка…") { profile in
-            guard let pid = await self.listenerPID(on: port) else { return .idle }
-            let arguments = await self.processArguments(pid: pid)
-            guard self.matchesTunnel(arguments, profile: profile, marker: marker) else {
-                throw UserFacingError("Порт \(port) занят чужим процессом PID \(pid). Приложение не будет его останавливать.")
-            }
-            _ = try await self.runner.run("/bin/kill", arguments: [String(pid)])
-            self.launchedProcesses.removeValue(forKey: self.processKey(profile, kind))
+    private func stopRDPProcess(_ profile: ServerProfile) async {
+        await perform(profile, keyPath: \.rdp, working: "Отключение RDP…") { valid in
+            try await self.deviceSOCKS.stop(valid, kind: .rdp)
             return .idle
         }
     }
@@ -703,15 +717,6 @@ final class TunnelController: ObservableObject {
         )
         guard let first = result?.output.split(whereSeparator: \.isNewline).first else { return nil }
         return Int32(first.trimmingCharacters(in: .whitespacesAndNewlines))
-    }
-
-    private func processArguments(pid: Int32) async -> String {
-        let result = try? await runner.run(
-            "/bin/ps",
-            arguments: ["-p", String(pid), "-o", "args="],
-            requireSuccess: false
-        )
-        return result?.output ?? ""
     }
 
     private func isApplicationRunning(_ application: ManagedApplication) -> Bool {
@@ -728,15 +733,25 @@ final class TunnelController: ObservableObject {
     }
 
     private func waitForPort(_ port: Int, process: Process, attempts: Int = 30) async throws -> Int32 {
-        for _ in 0..<attempts {
-            if let pid = await listenerPID(on: port) { return pid }
-            if !process.isRunning {
-                throw UserFacingError("SSH завершился до открытия порта \(port). Проверьте alias, ключ и сеть.")
+        do {
+            for _ in 0..<attempts {
+                try Task.checkCancellation()
+                if let pid = await listenerPID(on: port) {
+                    guard pid == process.processIdentifier, process.isRunning else {
+                        throw UserFacingError("Локальный порт занят другим процессом.")
+                    }
+                    return pid
+                }
+                guard process.isRunning else {
+                    throw UserFacingError("SSH завершился до открытия порта \(port). Проверьте alias, ключ и сеть.")
+                }
+                try await Task.sleep(nanoseconds: 250_000_000)
             }
-            try await Task.sleep(nanoseconds: 250_000_000)
+            throw UserFacingError("SSH не открыл локальный порт \(port) за отведённое время.")
+        } catch {
+            if process.isRunning { process.terminate() }
+            throw error
         }
-        process.terminate()
-        throw UserFacingError("SSH не открыл локальный порт \(port) за отведённое время.")
     }
 
     private func openRDP(_ profile: ServerProfile) throws {
@@ -747,10 +762,6 @@ final class TunnelController: ObservableObject {
         guard NSWorkspace.shared.open(file) else {
             throw UserFacingError("Не удалось открыть RDP-клиент. Установите Windows App или Microsoft Remote Desktop.")
         }
-    }
-
-    private func processKey(_ profile: ServerProfile, _ kind: String) -> String {
-        "\(profile.id.uuidString):\(kind)"
     }
 
     @discardableResult
@@ -836,17 +847,6 @@ final class TunnelController: ObservableObject {
 
     private func applicationKey(_ application: ManagedApplication, _ profile: ServerProfile) -> String {
         "\(profile.id.uuidString):\(application.id)"
-    }
-
-    private func matchesTunnel(_ arguments: String, profile: ServerProfile, marker: String) -> Bool {
-        let endpoint = marker == "-D"
-            ? "127.0.0.1:\(profile.proxyPort)"
-            : "127.0.0.1:\(profile.rdpLocalPort):\(profile.rdpTargetHost):\(profile.rdpTargetPort)"
-        let words = arguments.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard let executable = words.first, URL(fileURLWithPath: executable).lastPathComponent == "ssh",
-              let markerIndex = words.firstIndex(of: marker), markerIndex + 1 < words.count else { return false }
-        let alias = marker == "-D" ? profile.personalProxySSHAlias : profile.sshAlias
-        return words[markerIndex + 1] == endpoint && words.last == alias
     }
 
     private func update(

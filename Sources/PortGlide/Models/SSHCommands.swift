@@ -9,33 +9,8 @@ enum SSHCommands {
         ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=yes", "--", profile.sshAlias, "true"]
     }
 
-    static func proxy(for profile: ServerProfile) -> [String] {
-        [
-            "-N", "-D", "127.0.0.1:\(profile.proxyPort)",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=4",
-            "-o", "TCPKeepAlive=yes",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-a", "-x", "--",
-            profile.personalProxySSHAlias
-        ]
-    }
-
-    static func rdp(for profile: ServerProfile) -> [String] {
-        let forwarding = "127.0.0.1:\(profile.rdpLocalPort):\(profile.rdpTargetHost):\(profile.rdpTargetPort)"
-        return [
-            "-N", "-L", forwarding,
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=4",
-            "-o", "TCPKeepAlive=yes",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-a", "-x", "--",
-            profile.sshAlias
-        ]
-    }
-
     static func checkRemoteRDP(for profile: ServerProfile) -> [String] {
-        let command = "timeout 5 nc -z -w 3 \(profile.rdpTargetHost) \(profile.rdpTargetPort)"
+        let command = "timeout 5 nc -z -w 3 -- \(profile.rdpTargetHost) \(profile.rdpTargetPort)"
         return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=yes", "--", profile.sshAlias, command]
     }
 

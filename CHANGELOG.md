@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Require local process consent for proxy and RDP access; use private direct SSH streams without reusable control sockets.
+- Isolate profile bridges, fail closed on upstream loss, validate single-transaction HTTP framing, and route registered work destinations only through the work backend.
+- Verify Discord helper resources before administrative authorization, secure local profile and proxy state files, remove deleted profiles’ Keychain entries, and bound process and VPN helper operations.
+- Preserve legacy profiles during validation changes and allow recovery of saved network settings even when a profile is unavailable.
+
 - Launch a single Discord client with the local HTTP bridge and an on-demand SSH relay for voice and Go Live. Check the client signature and verify UDP discovery replies before forwarding media.
 - Add a dedicated WhatsApp switch for local chat and media forwarding through a verified SOCKS5 tunnel.
 - Add device-local VPN relaying and private server VPN sessions with credentials supplied over SSH stdin.

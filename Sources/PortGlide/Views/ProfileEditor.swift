@@ -5,11 +5,13 @@ import UniformTypeIdentifiers
 struct ProfileEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: ServerProfile
+    @State private var workHostsText: String
     @State private var errorMessage: String?
     let onSave: (ServerProfile) throws -> Void
 
     init(profile: ServerProfile, onSave: @escaping (ServerProfile) throws -> Void) {
         _draft = State(initialValue: profile)
+        _workHostsText = State(initialValue: (profile.serverWorkHosts ?? []).joined(separator: ", "))
         self.onSave = onSave
     }
 
@@ -32,6 +34,11 @@ struct ProfileEditor: View {
                     Text("Отдельный SSH-профиль для личного прокси. Если поле пустое, используется основной SSH alias.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if draft.deviceVPN == nil && !(draft.proxySSHAlias ?? "").isEmpty {
+                        TextField("Рабочие хосты через запятую", text: $workHostsText)
+                        Text("Рабочий ПК, частные IP и указанные имена используют основной SSH alias.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Section("Системный HTTP/HTTPS proxy") {
                     TextField("Локальный порт bridge", value: $draft.systemProxyPort, format: .number)
@@ -97,6 +104,8 @@ struct ProfileEditor: View {
 
     private func save() {
         do {
+            let hosts = workHostsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            draft.serverWorkHosts = hosts.isEmpty ? nil : hosts
             try onSave(draft)
             dismiss()
         } catch {

@@ -1,5 +1,7 @@
 from pathlib import Path
 import runpy
+import os
+import time
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
@@ -23,3 +25,16 @@ class ServerVPNTests(unittest.TestCase):
                 patch("builtins.open", mock_open()), patch("fcntl.flock"):
             self.assertEqual(main(), 3)
             stdin.buffer.read.assert_not_called()
+
+    def test_unfinished_credential_pipe_has_a_deadline(self):
+        helper = Path(__file__).resolve().parents[1] / "scripts/remote/portglide-work-vpn"
+        read_identity = runpy.run_path(str(helper))["read_identity"]
+        reader, writer = os.pipe()
+        try:
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                read_identity(reader, timeout=0.1)
+            self.assertLess(time.monotonic() - started, 1)
+        finally:
+            os.close(reader)
+            os.close(writer)

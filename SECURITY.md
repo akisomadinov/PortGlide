@@ -25,3 +25,13 @@ Remote service control uses non-interactive `sudo -n`. Configure the narrowest p
 The optional device-local VPN authenticates inside OpenVPN Connect on the Mac. The profile disables password saving. SSH carries the encrypted VPN packets to the configured public gateway.
 
 In the server VPN mode, the client authenticates to the VPN gateway on the private VPS. PortGlide sends the password and client TLS key material via authenticated SSH stdin. The root-owned helper uses tmpfs and systemd service credentials. It rejects hosts with active swap. Stopping the service releases its credentials. The running VPS and its privileged administrators can access the active session’s secrets. After successful authentication, PortGlide stores the password on the Mac with `WhenUnlockedThisDeviceOnly`.
+
+## Local socket and privileged-operation boundaries
+
+PortGlide authorizes the actual local TCP peer (UID, PID and process identity) before forwarding, with per-process user approval. SSH forwarding uses separate connections with ControlMaster disabled so there is no shared mux socket to bypass the listener. The operating system account remains a trust boundary: software already controlling the account can use its own SSH credentials or change files and applications owned by that account. PortGlide does not sandbox other macOS applications.
+
+Before Discord requests administrator authorization, the running application's signature and resource seal are verified, and its embedded hashes are matched to the exact Python source passed to the interpreter. For local builds the normal ad hoc signature and integrity checks protect against resource modification during execution. Distributed builds should use a trusted Developer ID signing identity (`PORTGLIDE_SIGN_IDENTITY`) and notarization. The Discord route is adaptive; its first discovery can be direct and a strict traffic kill switch requires platform-level network enforcement. Do not treat the feature as a full VPN.
+
+The local proxy is fail-closed when an owned upstream or its specific connected socket cannot be verified. PortGlide attempts to reserve the saved system proxy endpoint on restart and offers network restoration even if its profile is unavailable. A forced termination can leave macOS pointing at a local port until the application is relaunched or the settings are restored.
+
+For ordinary HTTP the bridge accepts one unambiguous request per connection. HTTPS uses CONNECT; plain HTTP protocol upgrades are not forwarded. To update the server-side VPN input deadline and control locking, install the new version of `scripts/remote/portglide-work-vpn` on the designated VPS using the existing root-owned installation procedure.

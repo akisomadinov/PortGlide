@@ -194,19 +194,26 @@ enum SystemProxyError: LocalizedError, Equatable {
 @MainActor
 final class SystemProxyManager {
     private let runner: CommandRunner
-    private let bridge: LocalProxyBridge
+    private struct BridgeSlot {
+        let profile: ServerProfile
+        let bridge: LocalProxyBridge
+        let startup: Task<Void, Error>
+    }
+    private var bridges: [UUID: BridgeSlot] = [:]
+    private var orphanGuard: LocalProxyBridge?
     private let stateURL: URL
     private var storedSession: StoredSystemProxySession?
+    private var changing = false
+    private var invalidSession = false
 
     init(
         runner: CommandRunner = CommandRunner(),
-        bridge: LocalProxyBridge = LocalProxyBridge(),
         stateURL: URL? = nil
     ) {
         self.runner = runner
-        self.bridge = bridge
         self.stateURL = stateURL ?? Self.defaultStateURL
         storedSession = try? Self.loadSession(from: self.stateURL)
+        invalidSession = storedSession == nil && FileManager.default.fileExists(atPath: self.stateURL.path)
     }
 
     static var hasPersistedSession: Bool {
@@ -217,18 +224,69 @@ final class SystemProxyManager {
         storedSession?.profileID == profile.id
     }
 
-    func startLocalBridge(for profile: ServerProfile) async throws {
-        try await bridge.start(listenPort: profile.systemProxyPort, socksPort: profile.proxyPort)
+    func startLocalBridge(for profile: ServerProfile, verify: @escaping ProxyUpstreamVerifier) async throws {
+        if let slot = bridges[profile.id] {
+            if slot.profile == profile {
+                try await slot.startup.value
+                guard bridges[profile.id]?.bridge === slot.bridge else { throw SystemProxyError.invalidSystemOutput("Профиль proxy изменился во время запуска.") }
+                if slot.bridge.isRunning { return }
+            }
+            slot.startup.cancel()
+            slot.bridge.stop()
+            bridges.removeValue(forKey: profile.id)
+        }
+        if hasSession(for: profile) { orphanGuard?.stop(); orphanGuard = nil }
+        let bridge = LocalProxyBridge(verifyUpstream: verify)
+        let startup = Task {
+            try Task.checkCancellation()
+            try await bridge.start(listenPort: profile.systemProxyPort, socksPort: profile.proxyPort)
+        }
+        bridges[profile.id] = BridgeSlot(profile: profile, bridge: bridge, startup: startup)
+        do {
+            try await startup.value
+            guard bridges[profile.id]?.bridge === bridge else { throw SystemProxyError.invalidSystemOutput("Прокси был остановлен.") }
+        }
+        catch {
+            if bridges[profile.id]?.bridge === bridge { bridges.removeValue(forKey: profile.id) }
+            bridge.stop()
+            throw error
+        }
     }
 
-    func stopLocalBridge() { bridge.stop() }
+    func stopLocalBridge(for profile: ServerProfile, keepListener: Bool = false) {
+        if keepListener || hasSession(for: profile) {
+            bridges[profile.id]?.bridge.invalidateSessions()
+        } else if let slot = bridges.removeValue(forKey: profile.id) {
+            slot.startup.cancel()
+            slot.bridge.stop()
+        }
+    }
 
-    func enable(for profile: ServerProfile) async throws {
+    func protectPersistedEndpoint(in profiles: [ServerProfile], verifier: (ServerProfile) -> ProxyUpstreamVerifier) async throws {
+        guard !invalidSession else { throw SystemProxyError.invalidSystemOutput("Сохранённые сетевые настройки повреждены.") }
+        guard let session = storedSession else { return }
+        if let profile = profiles.first(where: { $0.id == session.profileID && $0.systemProxyPort == session.bridgePort && $0.proxyPort == session.socksPort }) {
+            try await startLocalBridge(for: profile, verify: verifier(profile))
+        } else {
+            let guardBridge = LocalProxyBridge(verifyUpstream: { _ in false }, authorizePeer: { _, _ in false })
+            orphanGuard = guardBridge
+            try await guardBridge.start(listenPort: session.bridgePort, socksPort: session.socksPort)
+            throw SystemProxyError.invalidSystemOutput("Профиль сохранённого системного proxy недоступен. Восстановите сеть.")
+        }
+    }
+
+    func enable(for profile: ServerProfile, verify: @escaping ProxyUpstreamVerifier) async throws {
+        guard !changing, !invalidSession else { throw SystemProxyError.invalidSystemOutput("Настройки proxy заняты или сохранённое состояние повреждено.") }
+        changing = true
+        defer { changing = false }
         if let storedSession {
             guard storedSession.profileID == profile.id else {
                 throw SystemProxyError.activeForAnotherProfile
             }
-            try await bridge.start(listenPort: storedSession.bridgePort, socksPort: storedSession.socksPort)
+            guard storedSession.bridgePort == profile.systemProxyPort, storedSession.socksPort == profile.proxyPort else {
+                throw SystemProxyError.invalidSystemOutput("Параметры профиля изменились. Сначала восстановите настройки сети.")
+            }
+            try await startLocalBridge(for: profile, verify: verify)
             if !(await isApplied(storedSession)) {
                 try await runAsAdministrator(SystemProxyCommandBuilder.enable(
                     networkService: storedSession.snapshot.networkService,
@@ -256,8 +314,8 @@ final class SystemProxyManager {
             )
         }
 
-        let bridgeWasRunning = bridge.isRunning && bridge.listenPort == profile.systemProxyPort && bridge.socksPort == profile.proxyPort
-        try await bridge.start(listenPort: profile.systemProxyPort, socksPort: profile.proxyPort)
+        let bridgeWasRunning = bridges[profile.id]?.bridge.isRunning == true
+        try await startLocalBridge(for: profile, verify: verify)
         let session = StoredSystemProxySession(
             profileID: profile.id,
             socksPort: profile.proxyPort,
@@ -275,7 +333,7 @@ final class SystemProxyManager {
             if !(await usesBridgeEndpoint(session)) {
                 storedSession = nil
                 try? FileManager.default.removeItem(at: stateURL)
-                if !bridgeWasRunning { bridge.stop() }
+                if !bridgeWasRunning { stopLocalBridge(for: profile) }
             }
             throw error
         }
@@ -287,33 +345,64 @@ final class SystemProxyManager {
     }
 
     func disable(for profile: ServerProfile, keepBridge: Bool = false) async throws {
+        guard !changing, !invalidSession else { throw SystemProxyError.invalidSystemOutput("Настройки proxy заняты или сохранённое состояние повреждено.") }
+        changing = true
+        defer { changing = false }
         guard let session = storedSession else {
-            if !keepBridge { bridge.stop() }
+            if !keepBridge { stopLocalBridge(for: profile) }
             return
         }
         guard session.profileID == profile.id else {
             throw SystemProxyError.activeForAnotherProfile
         }
-        try await runAsAdministrator(SystemProxyCommandBuilder.restore(session.snapshot))
-        guard await isRestored(session.snapshot) else {
-            throw SystemProxyError.invalidSystemOutput(
-                "Не удалось полностью восстановить предыдущие настройки proxy macOS. Повторите выключение."
-            )
-        }
-        if !keepBridge { bridge.stop() }
-        storedSession = nil
-        try? FileManager.default.removeItem(at: stateURL)
+        try await restore(session)
+        if !keepBridge { stopLocalBridge(for: profile) }
     }
 
-    func state(for profile: ServerProfile, socksIsActive: Bool) async -> ConnectionState {
+    func restoreStoredSession() async throws {
+        guard !changing, !invalidSession, let session = storedSession else {
+            throw SystemProxyError.invalidSystemOutput("Снимок сети недоступен или настройки заняты.")
+        }
+        changing = true
+        defer { changing = false }
+        try await restore(session)
+    }
+
+    private func restore(_ session: StoredSystemProxySession) async throws {
+        try await runAsAdministrator(SystemProxyCommandBuilder.restore(session.snapshot))
+        guard await isRestored(session.snapshot) else {
+            throw SystemProxyError.invalidSystemOutput("Не удалось полностью восстановить предыдущие настройки proxy macOS. Повторите выключение.")
+        }
+        storedSession = nil
+        orphanGuard?.stop(); orphanGuard = nil
+        do { try FileManager.default.removeItem(at: stateURL) }
+        catch {
+            if FileManager.default.fileExists(atPath: stateURL.path) {
+                storedSession = session
+                throw error
+            }
+        }
+    }
+
+    func state(for profile: ServerProfile, socksIsActive: Bool, verify: @escaping ProxyUpstreamVerifier) async -> ConnectionState {
+        if invalidSession { return .failed("Снимок настроек proxy повреждён. Проверьте сетевые настройки macOS.") }
         guard let session = storedSession, session.profileID == profile.id else {
             return .idle
         }
         guard socksIsActive else {
+            if session.bridgePort != profile.systemProxyPort || session.socksPort != profile.proxyPort {
+                return .warning("Параметры профиля изменились. Восстановите настройки сети.")
+            }
+            do { try await startLocalBridge(for: profile, verify: verify) }
+            catch { return .failed(error.localizedDescription) }
+            bridges[profile.id]?.bridge.invalidateSessions()
             return .warning("Включён, но SOCKS5 не работает")
         }
         do {
-            try await bridge.start(listenPort: session.bridgePort, socksPort: session.socksPort)
+            guard session.bridgePort == profile.systemProxyPort, session.socksPort == profile.proxyPort else {
+                return .warning("Параметры профиля изменились. Восстановите настройки сети.")
+            }
+            try await startLocalBridge(for: profile, verify: verify)
             return await isApplied(session)
                 ? .active("Системный proxy включён")
                 : .warning("Настройки macOS были изменены")
@@ -446,7 +535,7 @@ final class SystemProxyManager {
     private func runAsAdministrator(_ shellScript: String) async throws {
         let script = "do shell script \"\(ShellArgumentEscaper.appleScriptString(shellScript))\" with administrator privileges"
         do {
-            _ = try await runner.run("/usr/bin/osascript", arguments: ["-e", script])
+            _ = try await runner.run("/usr/bin/osascript", arguments: ["-e", script], timeout: 120)
         } catch let error as CommandError {
             if error.localizedDescription.localizedCaseInsensitiveContains("canceled")
                 || error.localizedDescription.localizedCaseInsensitiveContains("cancelled") {
@@ -457,15 +546,13 @@ final class SystemProxyManager {
     }
 
     private func persist(_ session: StoredSystemProxySession) throws {
-        let directory = stateURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(session).write(to: stateURL, options: .atomic)
+        try PrivateFile.write(encoder.encode(session), to: stateURL)
     }
 
     private static func loadSession(from url: URL) throws -> StoredSystemProxySession {
-        try JSONDecoder().decode(StoredSystemProxySession.self, from: Data(contentsOf: url))
+        try JSONDecoder().decode(StoredSystemProxySession.self, from: PrivateFile.read(url))
     }
 
     private static var defaultStateURL: URL {

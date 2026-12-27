@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import resource
 import signal
+import select
 import subprocess
 import sys
 import time
@@ -33,7 +34,7 @@ def validated(payload):
 
 def control(action):
     return subprocess.run(["/usr/bin/systemctl", action, UNIT], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, check=False).returncode
+                          stderr=subprocess.DEVNULL, check=False, timeout=60).returncode
 
 
 def clean():
@@ -47,7 +48,7 @@ def ready():
     if control("is-active") != 0:
         return False
     result = subprocess.run(["/usr/sbin/ip", "-j", "-4", "addr", "show", "dev", "pgwork0"],
-                            capture_output=True, check=False)
+                            capture_output=True, check=False, timeout=5)
     return result.returncode == 0 and any(link.get("addr_info") for link in json.loads(result.stdout))
 
 
@@ -63,8 +64,35 @@ def await_tunnel(timeout=45):
 
 
 def protected_memory():
-    kind = subprocess.check_output(["/usr/bin/findmnt", "-n", "-o", "FSTYPE", "-T", "/run"]).strip()
+    kind = subprocess.check_output(["/usr/bin/findmnt", "-n", "-o", "FSTYPE", "-T", "/run"], timeout=5).strip()
     return kind == b"tmpfs" and len(Path("/proc/swaps").read_text().splitlines()) == 1
+
+
+def read_identity(fd, timeout=10):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise TimeoutError("Credential input expired")
+        chunk = os.read(fd, 32769 - len(data))
+        if not chunk:
+            return validated(json.loads(data))
+        data.extend(chunk)
+        if len(data) > 32768:
+            raise ValueError("Invalid credential size")
+
+
+def acquire(lock, timeout=5):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("VPN control busy")
+            time.sleep(0.1)
 
 
 def main():
@@ -79,17 +107,18 @@ def main():
         return 2
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    files = None
+    if sys.argv[1] != "stop":
+        if not protected_memory() or not control_firewall_active():
+            return 3
+        files = read_identity(sys.stdin.fileno())
     with open("/run/portglide-work-control.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        acquire(lock)
         clean()
         if sys.argv[1] == "stop":
             return control("stop")
         if not protected_memory() or not control_firewall_active():
             return 3
-        raw = sys.stdin.buffer.read(32769)
-        if len(raw) > 32768:
-            return 2
-        files = validated(json.loads(raw))
         if sys.argv[1] == "start" and ready():
             return 0
         STAGING.mkdir(mode=0o700)
@@ -97,7 +126,11 @@ def main():
             for name, value in zip(FILES, files):
                 with (STAGING / name).open("x") as handle:
                     handle.write(value)
-            if control("restart") != 0 or not await_tunnel():
+            try:
+                connected = control("restart") == 0 and await_tunnel()
+            except subprocess.SubprocessError:
+                connected = False
+            if not connected:
                 # Authentication is attempted once per user action.
                 control("stop")
                 return 4
@@ -108,7 +141,7 @@ def main():
 
 def control_firewall_active():
     result = subprocess.run(["/usr/sbin/nft", "--stateless", "--numeric", "list", "table", "inet", "portglide_work"],
-                            capture_output=True, check=False)
+                            capture_output=True, check=False, timeout=5)
     expected = Path("/etc/portglide/work-firewall.sha256").read_text().strip()
     return result.returncode == 0 and hashlib.sha256(result.stdout).hexdigest() == expected
 

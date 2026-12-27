@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import CryptoKit
 
 @MainActor
 final class DiscordVoice {
@@ -13,15 +14,20 @@ final class DiscordVoice {
     func start(for profile: ServerProfile, instance: NSRunningApplication) {
         stop()
         owner = profile.id
-        guard let helper = Bundle.main.url(forResource: "discord_voice", withExtension: "py") else {
-            update(.warning("Нет модуля голосовой связи"))
+        let scripts: [String]
+        do {
+            try DiscordHelperIntegrity.verifyRunningBundle()
+            scripts = try DiscordHelperIntegrity.load(from: Bundle.main.resourceURL)
+        }
+        catch {
+            update(.warning("Проверка целостности модуля Discord не пройдена"))
             return
         }
         let process = Process()
         let pipe = Pipe()
         let events = Pipe()
         process.executableURL = URL(filePath: "/usr/bin/python3")
-        process.arguments = ["-I", "-B", "-S", helper.path, profile.personalProxySSHAlias]
+        process.arguments = ["-I", "-B", "-S", "-c", scripts[0], profile.personalProxySSHAlias, scripts[1], scripts[2]]
         process.standardInput = pipe
         process.standardOutput = events
         process.standardError = FileHandle.nullDevice
@@ -45,7 +51,7 @@ final class DiscordVoice {
             }
         }
         Task { [weak self] in
-            var failure = "Нужно разрешение macOS для голоса"
+            var failure = "Голосовой маршрут недоступен · возможен прямой трафик"
             do {
                 for try await line in events.fileHandleForReading.bytes.lines {
                     guard let self, self.child === process else { return }
@@ -56,12 +62,12 @@ final class DiscordVoice {
                     case "TUN": failure = "macOS не открыла сетевой интерфейс"
                     case "WATCH": failure = "Не удалось определить голосовой маршрут"
                     case "READY":
-                        failure = "Соединение с голосовым прокси прервано"
-                        self.update(.active("Прокси включён · Голос готов"))
+                        failure = "Голосовой прокси прерван · возможен прямой трафик"
+                        self.update(.active("Чат через прокси · Голос готов"))
                     case "ROUTE": self.update(.working("Подключаем голосовой канал…"))
-                    case "ACTIVE": self.update(.active("Чат и голос через прокси"))
+                    case "ACTIVE": self.update(.active("Чат через прокси · Медиа активно"))
                     case "CONFLICT":
-                        failure = "Маршрут голосового сервера занят"
+                        failure = "Маршрут занят · возможен прямой трафик"
                         self.update(.warning(failure))
                     default: continue
                     }
@@ -74,6 +80,17 @@ final class DiscordVoice {
             self.owner = profile.id
             self.update(.warning(failure))
         }
+    }
+
+    func isRunning(for profile: ServerProfile) -> Bool {
+        owner == profile.id && child?.isRunning == true
+    }
+
+    func connectionLost() {
+        guard let owner else { return }
+        stop()
+        self.owner = owner
+        update(.warning("Прокси отключён · голос может идти напрямую"))
     }
 
     func stop() {

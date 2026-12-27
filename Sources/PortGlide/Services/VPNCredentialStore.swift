@@ -38,6 +38,16 @@ final class VPNCredentialStore {
         return try JSONDecoder().decode(VPNCredentials.self, from: data)
     }
 
+    func remove(profileID: ServerProfile.ID) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: profileID.uuidString
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError.status(status) }
+    }
+
     func save(_ credentials: VPNCredentials, profileID: ServerProfile.ID) throws {
         let data = try JSONEncoder().encode(credentials)
         let key: [String: Any] = [
